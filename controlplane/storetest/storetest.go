@@ -13,26 +13,29 @@ import (
 // T0 is the fixed reference time used by the suite.
 var T0 = time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
 
+// cases are the suite's checks, in order.
+var cases = []struct {
+	name string
+	fn   func(testing.TB, controlplane.Store)
+}{
+	{"UpsertDiff", testUpsertDiff},
+	{"UpsertConflict", testUpsertConflict},
+	{"ScheduleChangedTimestamp", testScheduleChangedTimestamp},
+	{"LegacyUpsertJobs", testLegacyUpsert},
+	{"PingToken", testPingToken},
+	{"RunsOrderingAndLimits", testRuns},
+	{"RunNoRegression", testRunNoRegression},
+	{"RunValidation", testRunValidation},
+	{"Durations", testDurations},
+	{"AlertDedupeResolve", testAlerts},
+	{"Audit", testAudit},
+	{"HostTokens", testTokens},
+}
+
 // Run runs the suite. newStore must return a fresh, empty store for each call.
 func Run(t *testing.T, newStore func(t *testing.T) controlplane.Store) {
 	t.Helper()
-	for _, tc := range []struct {
-		name string
-		fn   func(*testing.T, controlplane.Store)
-	}{
-		{"UpsertDiff", testUpsertDiff},
-		{"UpsertConflict", testUpsertConflict},
-		{"ScheduleChangedTimestamp", testScheduleChangedTimestamp},
-		{"LegacyUpsertJobs", testLegacyUpsert},
-		{"PingToken", testPingToken},
-		{"RunsOrderingAndLimits", testRuns},
-		{"RunNoRegression", testRunNoRegression},
-		{"RunValidation", testRunValidation},
-		{"Durations", testDurations},
-		{"AlertDedupeResolve", testAlerts},
-		{"Audit", testAudit},
-		{"HostTokens", testTokens},
-	} {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStore(t)
 			t.Cleanup(func() { s.Close() })
@@ -45,7 +48,7 @@ func job(host, id, sched string) api.JobSpec {
 	return api.JobSpec{ID: id, Host: host, Name: id, Schedule: sched, Command: "/bin/" + id, Source: "/etc/crontab:1"}
 }
 
-func must(t *testing.T, err error) {
+func must(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +75,7 @@ func eq(a, b []string) bool {
 	return true
 }
 
-func testUpsertDiff(t *testing.T, s controlplane.Store) {
+func testUpsertDiff(t testing.TB, s controlplane.Store) {
 	a, b, c := job("h1", "a", "* * * * *"), job("h1", "b", "0 * * * *"), job("h1", "c", "@daily")
 	a.Annotations = map[string]string{"late": "10m"}
 	d, err := s.UpsertJobsDiff("h1", []api.JobSpec{c, a, b}, T0)
@@ -122,7 +125,7 @@ func testUpsertDiff(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testUpsertConflict(t *testing.T, s controlplane.Store) {
+func testUpsertConflict(t testing.TB, s controlplane.Store) {
 	_, err := s.UpsertJobsDiff("h1", []api.JobSpec{job("h1", "a", "@daily")}, T0)
 	must(t, err)
 	_, err = s.UpsertJobsDiff("h2", []api.JobSpec{job("h2", "b", "@daily"), job("h2", "a", "@daily")}, T0)
@@ -135,7 +138,7 @@ func testUpsertConflict(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testScheduleChangedTimestamp(t *testing.T, s controlplane.Store) {
+func testScheduleChangedTimestamp(t testing.TB, s controlplane.Store) {
 	a := job("h1", "a", "@daily")
 	_, err := s.UpsertJobsDiff("h1", []api.JobSpec{a}, T0)
 	must(t, err)
@@ -156,7 +159,7 @@ func testScheduleChangedTimestamp(t *testing.T, s controlplane.Store) {
 	}
 	recs, err := s.JobRecords()
 	must(t, err)
-	if len(recs) != 1 || recs[0].Spec.Schedule != "@hourly" {
+	if len(recs) != 1 || recs[0].Spec.Schedule != "@hourly" || !recs[0].FirstSeen.Equal(T0) || !recs[0].ScheduleChanged.Equal(T0.Add(2*time.Hour)) {
 		t.Fatalf("records = %+v", recs)
 	}
 	if _, ok, _ := s.Job("nope"); ok {
@@ -164,7 +167,7 @@ func testScheduleChangedTimestamp(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testLegacyUpsert(t *testing.T, s controlplane.Store) {
+func testLegacyUpsert(t testing.TB, s controlplane.Store) {
 	added, removed, changed, err := s.UpsertJobs("h1", []api.JobSpec{job("h1", "a", "@daily")})
 	must(t, err)
 	if len(added) != 1 || len(removed)+len(changed) != 0 {
@@ -178,7 +181,7 @@ func testLegacyUpsert(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testPingToken(t *testing.T, s controlplane.Store) {
+func testPingToken(t testing.TB, s controlplane.Store) {
 	a := job("gha", "deploy", "0 4 * * *")
 	a.Annotations = map[string]string{"ping": "tok123"}
 	_, err := s.UpsertJobsDiff("gha", []api.JobSpec{a, job("gha", "other", "@daily")}, T0)
@@ -204,7 +207,7 @@ func run(id, job string, started time.Time, st api.RunStatus) api.Run {
 	return r
 }
 
-func testRuns(t *testing.T, s controlplane.Store) {
+func testRuns(t testing.TB, s controlplane.Store) {
 	for i := 0; i < 5; i++ {
 		must(t, s.PutRun(run(string(rune('a'+i)), "j", T0.Add(time.Duration(i)*time.Hour), api.RunSucceeded)))
 	}
@@ -250,7 +253,7 @@ func testRuns(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testRunNoRegression(t *testing.T, s controlplane.Store) {
+func testRunNoRegression(t testing.TB, s controlplane.Store) {
 	must(t, s.PutRun(run("r", "j", T0, api.RunStarted)))
 	must(t, s.PutRun(run("r", "j", T0, api.RunSucceeded)))
 	must(t, s.PutRun(run("r", "j", T0, api.RunStarted))) // late duplicate start
@@ -267,7 +270,7 @@ func testRunNoRegression(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testRunValidation(t *testing.T, s controlplane.Store) {
+func testRunValidation(t testing.TB, s controlplane.Store) {
 	if err := s.PutRun(api.Run{JobID: "j"}); err == nil {
 		t.Error("run without id accepted")
 	}
@@ -276,7 +279,7 @@ func testRunValidation(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testDurations(t *testing.T, s controlplane.Store) {
+func testDurations(t testing.TB, s controlplane.Store) {
 	for i := 0; i < 4; i++ {
 		r := run(string(rune('a'+i)), "j", T0.Add(time.Duration(i)*time.Hour), api.RunSucceeded)
 		r.Finished = r.Started.Add(time.Duration(i+1) * time.Second)
@@ -291,7 +294,7 @@ func testDurations(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testAlerts(t *testing.T, s controlplane.Store) {
+func testAlerts(t testing.TB, s controlplane.Store) {
 	a1, existed, err := s.OpenAlert(api.Alert{JobID: "j", Kind: api.AlertFailed, Opened: T0, Message: "boom"})
 	must(t, err)
 	if existed || a1.ID == "" {
@@ -341,7 +344,7 @@ func testAlerts(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testAudit(t *testing.T, s controlplane.Store) {
+func testAudit(t testing.TB, s controlplane.Store) {
 	must(t, s.Audit("h1", T0, "legacy"))
 	must(t, s.AddAudit(api.AuditEntry{Host: "h2", At: T0.Add(time.Minute), Actor: "admin", JobID: "x", Action: "added", Message: "added x"}))
 	must(t, s.AddAudit(api.AuditEntry{Host: "h1", At: T0.Add(2 * time.Minute), Actor: "host:h1", JobID: "a", Action: "removed", Message: "removed a"}))
@@ -356,7 +359,7 @@ func testAudit(t *testing.T, s controlplane.Store) {
 	}
 }
 
-func testTokens(t *testing.T, s controlplane.Store) {
+func testTokens(t testing.TB, s controlplane.Store) {
 	must(t, s.PutHostToken("web1", "hash1", T0))
 	h, ok, err := s.HostByTokenHash("hash1")
 	must(t, err)

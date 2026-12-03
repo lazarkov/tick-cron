@@ -1,0 +1,11 @@
+# Every line below has a problem.
+61 * * * * /bin/minute-out-of-range
+0 18-06 * * * /bin/reversed-range
+* * * * /bin/too-few-fields
+crontab -l > backup.txt
+@every5m /bin/not-a-keyword
+0 0 * * *
+# tick: name=orphan
+TZ=Not/AZone
+# tick: retires=3 colour
+5 4 * * * /bin/ok-but-annotated

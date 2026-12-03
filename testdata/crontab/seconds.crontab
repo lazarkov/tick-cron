@@ -1,0 +1,4 @@
+# App-style 6-field schedules (leading seconds).
+*/10 * * * * * /usr/bin/poll
+0 0 12 * * ? /usr/bin/noon
+0 30 2 * * * root /usr/bin/looks-like-system

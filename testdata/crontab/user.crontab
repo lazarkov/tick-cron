@@ -1,0 +1,17 @@
+# A typical user crontab (crontab -e).
+SHELL=/bin/bash
+MAILTO="ops@example.com"
+PATH = /usr/local/bin:/usr/bin:/bin
+
+# tick: name=nightly-db retries=3 backoff=30s timeout=2h lock=true
+# tick: expect.file=/backups/db-*.sql.gz expect.newer=25h expect.minsize=1MB
+# tick: expect.stdout~="backup OK" alert=slack:#ops late=15m
+0 2 * * * /usr/local/bin/backup.sh
+
+*/5 * * * * /usr/bin/curl -fsS https://example.com/ping >/dev/null 2>&1
+@reboot /home/app/start.sh
+@daily find /tmp -mtime +7 -delete
+
+CRON_TZ=Europe/Berlin
+30 8 * * mon-fri echo "report for $(date +\%Y-\%m-\%d)" | mail -s report boss
+0 9 1 * * mail -s "monthly" boss%Hello,%%This is the monthly mail.%

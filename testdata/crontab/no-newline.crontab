@@ -1,0 +1,2 @@
+0 * * * * /bin/hourly
+15 3 * * * /bin/last-line-no-newline

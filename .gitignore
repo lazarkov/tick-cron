@@ -6,3 +6,7 @@ planning/
 .idea/
 .vscode/
 *.swp
+coverage.out
+coverage.log
+/tick
+/tickd

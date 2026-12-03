@@ -5,14 +5,14 @@ import "time"
 
 // JobSpec describes one scheduled job as an agent sees it (pushed as inventory).
 type JobSpec struct {
-	ID          string            `json:"id"`          // stable: host + source file + name (or line hash)
+	ID          string            `json:"id"` // stable: host + source file + name (or line hash)
 	Host        string            `json:"host"`
-	Name        string            `json:"name"`        // from "# tick: name=" or derived from the command
-	Schedule    string            `json:"schedule"`    // raw schedule expression, e.g. "*/5 * * * *" or "@daily"
-	Timezone    string            `json:"timezone"`    // IANA name; "" = host local
+	Name        string            `json:"name"`     // from "# tick: name=" or derived from the command
+	Schedule    string            `json:"schedule"` // raw schedule expression, e.g. "*/5 * * * *" or "@daily"
+	Timezone    string            `json:"timezone"` // IANA name; "" = host local
 	Command     string            `json:"command"`
 	User        string            `json:"user,omitempty"`
-	Source      string            `json:"source"`      // file path + line
+	Source      string            `json:"source"` // file path + line
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
@@ -22,26 +22,26 @@ type RunStatus string
 const (
 	RunStarted   RunStatus = "started"
 	RunSucceeded RunStatus = "succeeded"
-	RunFailed    RunStatus = "failed"    // non-zero exit, signal, or assertion failure
+	RunFailed    RunStatus = "failed" // non-zero exit, signal, or assertion failure
 	RunTimedOut  RunStatus = "timed_out"
-	RunSkipped   RunStatus = "skipped"   // e.g. overlap lock held
-	RunObserved  RunStatus = "observed"  // shadow mode: seen in syslog, exit code unknown
+	RunSkipped   RunStatus = "skipped"  // e.g. overlap lock held
+	RunObserved  RunStatus = "observed" // shadow mode: seen in syslog, exit code unknown
 )
 
 // Run is one execution of a job.
 type Run struct {
-	ID         string    `json:"id"`
-	JobID      string    `json:"job_id"`
-	Host       string    `json:"host"`
-	Scheduled  time.Time `json:"scheduled"`
-	Started    time.Time `json:"started"`
-	Finished   time.Time `json:"finished,omitempty"`
-	Status     RunStatus `json:"status"`
-	ExitCode   int       `json:"exit_code"`
-	Attempt    int       `json:"attempt"`
-	Reason     string    `json:"reason,omitempty"` // why it failed / was skipped
-	StdoutTail string    `json:"stdout_tail,omitempty"`
-	StderrTail string    `json:"stderr_tail,omitempty"`
+	ID         string            `json:"id"`
+	JobID      string            `json:"job_id"`
+	Host       string            `json:"host"`
+	Scheduled  time.Time         `json:"scheduled"`
+	Started    time.Time         `json:"started"`
+	Finished   time.Time         `json:"finished,omitempty"`
+	Status     RunStatus         `json:"status"`
+	ExitCode   int               `json:"exit_code"`
+	Attempt    int               `json:"attempt"`
+	Reason     string            `json:"reason,omitempty"` // why it failed / was skipped
+	StdoutTail string            `json:"stdout_tail,omitempty"`
+	StderrTail string            `json:"stderr_tail,omitempty"`
 	Assertions []AssertionResult `json:"assertions,omitempty"`
 }
 
@@ -101,7 +101,7 @@ type AuditEntry struct {
 	ID      int64     `json:"id"`
 	Host    string    `json:"host"`
 	At      time.Time `json:"at"`
-	Actor   string    `json:"actor,omitempty"`  // "host:<name>" or "admin"
+	Actor   string    `json:"actor,omitempty"` // "host:<name>" or "admin"
 	JobID   string    `json:"job_id,omitempty"`
 	Action  string    `json:"action,omitempty"` // "added" | "removed" | "changed" | free-form
 	Message string    `json:"message"`

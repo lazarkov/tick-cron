@@ -64,6 +64,10 @@ type Local struct {
 	// OnAttempt is called with each attempt that failed and will be retried, so callers can
 	// journal every attempt. The final attempt is Run's return value and is not passed here.
 	OnAttempt func(api.Run)
+	// OnStart, if set, is called with a "started" run right after each attempt's process starts;
+	// the finished attempt reuses the same ID, so a journal upsert replaces it. If the agent
+	// dies mid-run, the started record is what remains.
+	OnStart func(api.Run)
 	// KillGrace is how long a timed-out process group gets between SIGTERM and SIGKILL (default 5s).
 	KillGrace time.Duration
 	// WaitDelay bounds how long to wait for output pipes held open by background grandchildren
@@ -241,6 +245,11 @@ func (l *Local) attempt(ctx context.Context, s Spec, base api.Run, attempt int) 
 		r.Finished = l.now()
 		r.Status, r.ExitCode, r.Reason = api.RunFailed, -1, "start: "+err.Error()
 		return r
+	}
+	if l.OnStart != nil {
+		st := r
+		st.Status = api.RunStarted
+		l.OnStart(st)
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()

@@ -312,3 +312,12 @@ func TestCronEnv(t *testing.T) {
 		t.Fatalf("%v", m)
 	}
 }
+
+func TestOnStartSharesID(t *testing.T) {
+	var started []api.Run
+	l := &Local{OnStart: func(r api.Run) { started = append(started, r) }}
+	r := l.Run(context.Background(), testSpec(t, "true"), time.Now())
+	if len(started) != 1 || started[0].ID != r.ID || started[0].Status != api.RunStarted {
+		t.Fatalf("started = %+v, final %s", started, r.ID)
+	}
+}

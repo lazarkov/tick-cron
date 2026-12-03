@@ -84,3 +84,31 @@ type Alert struct {
 	Resolved time.Time `json:"resolved,omitempty"`
 	Message  string    `json:"message"`
 }
+
+// JobStatus is a JobSpec enriched with control-plane state (GET /v1/jobs).
+// JobSpec is embedded, so its fields stay at the top level of the JSON object.
+type JobStatus struct {
+	JobSpec
+	FirstSeen     time.Time   `json:"first_seen"`
+	LastRun       *Run        `json:"last_run,omitempty"`
+	NextExpected  *time.Time  `json:"next_expected,omitempty"`  // nil if the schedule has no periodic fire time
+	ScheduleError string      `json:"schedule_error,omitempty"` // why NextExpected could not be computed
+	OpenAlerts    []AlertKind `json:"open_alerts,omitempty"`
+}
+
+// AuditEntry is one record in the control plane's audit log (schedule changes per inventory push).
+type AuditEntry struct {
+	ID      int64     `json:"id"`
+	Host    string    `json:"host"`
+	At      time.Time `json:"at"`
+	Actor   string    `json:"actor,omitempty"`  // "host:<name>" or "admin"
+	JobID   string    `json:"job_id,omitempty"`
+	Action  string    `json:"action,omitempty"` // "added" | "removed" | "changed" | free-form
+	Message string    `json:"message"`
+}
+
+// HostToken is returned once when the control plane mints a per-host bearer token.
+type HostToken struct {
+	Host  string `json:"host"`
+	Token string `json:"token"`
+}

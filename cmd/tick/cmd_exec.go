@@ -5,9 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"tick/api"
@@ -33,6 +32,8 @@ func cmdExec(args []string) int {
 	shell := fs.String("shell", "/bin/sh", "shell that runs the command")
 	maxOut := fs.Int("max-output", executor.DefaultMaxOutput, "bytes of stdout/stderr tail kept in the journal")
 	quiet := fs.Bool("quiet", false, "do not pass the job's output through (it is still journaled)")
+	upf := addUplinkFlags(fs)
+	upTimeout := fs.Duration("uplink-timeout", 5*time.Second, "with --server: how long to try delivering each report before spooling it")
 	var expects stringList
 	fs.Var(&expects, "expect", "output assertion, e.g. --expect file=/backups/*.gz --expect minsize=1MB (repeatable)")
 	fs.Usage = func() {
@@ -99,15 +100,55 @@ func cmdExec(args []string) int {
 			}
 		}
 	}
-	ex := &executor.Local{OnStart: put, OnAttempt: func(r api.Run) {
-		put(r)
-		fmt.Fprintf(os.Stderr, "tick: %s: %s\n", r.JobID, r.Reason)
-	}}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Reporting to tickd, like the journal, must never stop or fail the job.
+	var rep *reporter
+	if cfg, ok, err := upf.config(*jpath); err != nil {
+		fmt.Fprintf(os.Stderr, "tick: warning: not reporting to the control plane: %v\n", err)
+	} else if ok {
+		cfg.Attempts, cfg.BaseBackoff = 2, 500*time.Millisecond
+		warnf := func(f string, a ...any) { fmt.Fprintf(os.Stderr, "tick: warning: "+f+"\n", a...) }
+		if rep, err = newReporter(cfg, 0, warnf); err != nil {
+			warnf("not reporting to the control plane: %v", err)
+		}
+	}
+	var sending sync.WaitGroup
+	report := func(r api.Run, now bool) {
+		if rep == nil {
+			return
+		}
+		rep.Record(r)
+		if now { // deliver "started" right away so tickd can spot a hung run
+			sending.Add(1)
+			go func() {
+				defer sending.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), *upTimeout)
+				defer cancel()
+				rep.flush(ctx)
+			}()
+		}
+	}
+	ex := &executor.Local{
+		OnStart: func(r api.Run) { put(r); report(r, true) },
+		OnAttempt: func(r api.Run) {
+			put(r)
+			report(r, false)
+			fmt.Fprintf(os.Stderr, "tick: %s: %s\n", r.JobID, r.Reason)
+		},
+	}
+
+	ctx, stop := signalContext()
 	defer stop()
-	r := ex.Run(ctx, spec, time.Now())
+	// crond starts jobs at the top of the minute: that minute is the fire time the run answers.
+	r := ex.Run(ctx, spec, time.Now().Truncate(time.Minute))
 	put(r)
+	if rep != nil {
+		report(r, false)
+		sending.Wait()
+		fctx, cancel := context.WithTimeout(context.Background(), *upTimeout)
+		rep.flush(fctx)
+		cancel()
+	}
 	return execExitCode(r)
 }
 

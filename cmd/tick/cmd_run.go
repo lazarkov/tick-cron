@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -295,9 +296,15 @@ func (lj loadedJob) spec(lockDir string) executor.Spec {
 	return lj.Opts.Apply(s)
 }
 
-func (lj loadedJob) jobSpec(host string) api.JobSpec {
+// jobSpec is the control-plane view of a loaded job. localTZ is the host's IANA zone, used when
+// the entry has no CRON_TZ/TZ, so tickd never has to guess the zone.
+func (lj loadedJob) jobSpec(host, localTZ string) api.JobSpec {
+	tz := lj.Entry.Timezone
+	if tz == "" {
+		tz = localTZ
+	}
 	return api.JobSpec{
-		ID: lj.ID, Host: host, Name: lj.ID, Schedule: lj.Entry.Schedule, Timezone: lj.Entry.Timezone,
+		ID: wireID(host, lj.ID), Host: host, Name: lj.ID, Schedule: lj.Entry.Schedule, Timezone: tz,
 		Command: lj.Entry.Command, User: lj.Owner, Source: lj.Source, Annotations: lj.Entry.Annotations,
 	}
 }
@@ -347,76 +354,173 @@ func cmdRun(args []string) int {
 	reloadEvery := fs.Duration("reload", time.Minute, "how often to check crontabs for changes")
 	keepAge := fs.Duration("keep", journal.DefaultRetention.MaxAge, "journal retention: max age of runs")
 	keepRuns := fs.Int("keep-runs", journal.DefaultRetention.MaxPerJob, "journal retention: max runs per job")
+	flushEvery := fs.Duration("flush", 10*time.Second, "with --server: how often to send buffered runs")
+	upf := addUplinkFlags(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tick run [--crontab FILE]... [--system FILE]... [--journal PATH]\n\nRuns the crontabs like crond does, adding retries, timeouts, locks, logs and assertions.\nStop crond first (replace mode), or every job runs twice.")
+		fmt.Fprintln(os.Stderr, "usage: tick run [--crontab FILE]... [--system FILE]... [--journal PATH] [--server URL --token-file FILE]\n\nRuns the crontabs like crond does, adding retries, timeouts, locks, logs and assertions.\nStop crond first (replace mode), or every job runs twice.")
 		fs.PrintDefaults()
 	}
 	if _, err := parseFlags(fs, args); err != nil {
 		return 2
 	}
 	logger := log.New(os.Stderr, "tick: ", log.LstdFlags)
-	logf := logger.Printf
-
-	store, err := journal.Open(*jpath)
+	d := &daemon{
+		srcs:        sourcesFromFlags(userFiles, systemFiles),
+		journalPath: *jpath,
+		lockDir:     *lockDir,
+		reloadEvery: *reloadEvery,
+		retention:   journal.Retention{MaxAge: *keepAge, MaxPerJob: *keepRuns},
+		host:        hostname(),
+		logf:        logger.Printf,
+		procs:       listProcesses,
+	}
+	ucfg, ok, err := upf.config(*jpath)
 	if err != nil {
 		return errorf("%v", err)
 	}
+	if ok {
+		if d.up, err = newReporter(ucfg, *flushEvery, logger.Printf); err != nil {
+			return errorf("%v", err)
+		}
+	}
+	ctx, stop := signalContext()
+	defer stop()
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	d.hup = hup
+	if err := d.run(ctx); err != nil {
+		return errorf("%v", err)
+	}
+	return 0
+}
+
+// daemon is "tick run" with its dependencies injectable for tests.
+type daemon struct {
+	srcs        []source
+	journalPath string
+	lockDir     string
+	reloadEvery time.Duration
+	retention   journal.Retention
+	host        string
+	logf        func(string, ...any)
+
+	clock         scheduler.Clock           // nil: wall clock
+	up            *reporter                 // nil: no control plane
+	procs         func() ([]process, error) // for the crond check; nil: skip
+	hup           <-chan os.Signal          // reload now
+	shutdownGrace time.Duration             // see scheduler.Scheduler.ShutdownGrace
+	uplinkTimeout time.Duration             // final flush budget on stop (default 10s)
+
+	started chan *scheduler.Scheduler // tests: receives the scheduler once it runs
+}
+
+func (d *daemon) now() time.Time {
+	if d.clock != nil {
+		return d.clock.Now()
+	}
+	return time.Now()
+}
+
+// inventory is the job list pushed to the control plane.
+func (d *daemon) inventory(loaded []loadedJob) []api.JobSpec {
+	tz := localZoneName()
+	out := make([]api.JobSpec, 0, len(loaded))
+	for _, lj := range loaded {
+		out = append(out, lj.jobSpec(d.up.host, tz))
+	}
+	return out
+}
+
+// run schedules the crontabs until ctx ends.
+func (d *daemon) run(ctx context.Context) error {
+	logf := d.logf
+	warnIfCronRunning(d.procs, logf)
+
+	store, err := journal.Open(d.journalPath)
+	if err != nil {
+		return err
+	}
 	defer store.Close()
-	ret := journal.Retention{MaxAge: *keepAge, MaxPerJob: *keepRuns}
-	if n, err := store.Prune(time.Now(), ret); err != nil {
+	if n, err := store.Prune(d.now(), d.retention); err != nil {
 		logf("journal prune: %v", err)
 	} else if n > 0 {
 		logf("journal: pruned %d old run(s)", n)
 	}
 
-	srcs := sourcesFromFlags(userFiles, systemFiles)
+	if d.up != nil {
+		d.up.Start()
+		timeout := d.uplinkTimeout
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		defer d.up.Stop(timeout)
+	}
 	load := func() []scheduler.Job {
-		loaded, warns, err := loadJobs(srcs)
+		loaded, warns, err := loadJobs(d.srcs)
 		for _, w := range warns {
 			logf("%s", w)
 		}
 		if err != nil {
 			logf("%v", err)
 		}
-		return schedulerJobs(loaded, *lockDir, logf)
+		if d.up != nil && err == nil {
+			d.up.SetInventory(d.inventory(loaded))
+		}
+		return schedulerJobs(loaded, d.lockDir, logf)
 	}
 	jobs := load()
-	logf("scheduling %d job(s) from %d crontab(s); journal %s", len(jobs), len(srcs), *jpath)
+	server := ""
+	if d.up != nil {
+		server = "; reporting to the control plane as " + d.up.host
+	}
+	logf("scheduling %d job(s) from %d crontab(s); journal %s%s", len(jobs), len(d.srcs), d.journalPath, server)
 
 	record := func(r api.Run) {
 		if err := store.Put(r); err != nil {
 			logf("journal: %v", err)
 		}
+		if d.up != nil {
+			d.up.Record(r)
+		}
 		if r.Status != api.RunStarted && r.Status != api.RunSucceeded {
 			logf("%s: %s: %s", r.JobID, r.Status, r.Reason)
 		}
 	}
-	ex := &executor.Local{Host: hostname(), OnAttempt: record, OnStart: record}
+	ex := &executor.Local{Host: d.host, OnAttempt: record, OnStart: record}
+	if d.clock != nil {
+		ex.Now = d.clock.Now
+	}
 	s := &scheduler.Scheduler{
-		Jobs:      jobs,
-		Exec:      ex,
-		Record:    record,
-		History:   lastScheduled(store),
-		RunReboot: scheduler.RebootOnce(filepath.Join(filepath.Dir(*jpath), "reboot.id"), scheduler.LinuxBootID),
-		Host:      hostname(),
-		Logf:      logf,
+		Jobs:          jobs,
+		Exec:          ex,
+		Clock:         d.clock,
+		Record:        record,
+		History:       lastScheduled(store),
+		RunReboot:     scheduler.RebootOnce(filepath.Join(filepath.Dir(d.journalPath), "reboot.id"), scheduler.LinuxBootID),
+		Host:          d.host,
+		Logf:          logf,
+		ShutdownGrace: d.shutdownGrace,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
+	reloadEvery := d.reloadEvery
+	if reloadEvery <= 0 {
+		reloadEvery = time.Minute
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		fp := fingerprint(srcs)
-		t := time.NewTicker(*reloadEvery)
+		defer wg.Done()
+		fp := fingerprint(d.srcs)
+		t := time.NewTicker(reloadEvery)
 		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-hup:
+			case <-d.hup:
 			case <-t.C:
-				nfp := fingerprint(srcs)
+				nfp := fingerprint(d.srcs)
 				if nfp == fp {
 					continue
 				}
@@ -426,14 +530,18 @@ func cmdRun(args []string) int {
 			if err := s.Reload(ctx, load()); err != nil {
 				return
 			}
-			if n, err := store.Prune(time.Now(), ret); err == nil && n > 0 {
+			if n, err := store.Prune(d.now(), d.retention); err == nil && n > 0 {
 				logf("journal: pruned %d old run(s)", n)
 			}
 		}
 	}()
+	if d.started != nil {
+		d.started <- s
+	}
 	s.Run(ctx)
+	wg.Wait()
 	logf("stopped")
-	return 0
+	return nil
 }
 
 // sortLoaded orders loaded jobs by ID.

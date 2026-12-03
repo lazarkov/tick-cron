@@ -2,14 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
+	"tick/api"
 	"tick/internal/journal"
 	"tick/internal/shadow"
 )
@@ -31,6 +34,9 @@ func cmdShadow(args []string) int {
 	grace := fs.Duration("grace", 2*time.Minute, "how late a start may be and still count as on time")
 	record := fs.Bool("record", false, "write observed and missed runs to the journal (idempotent)")
 	jpath := journalFlag(fs)
+	push := fs.Bool("push", false, "send the inventory and observed runs to the control plane (needs --server)")
+	upf := addUplinkFlags(fs)
+	upTimeout := fs.Duration("uplink-timeout", 30*time.Second, "with --push: how long to try before spooling")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tick shadow [--log FILE]... [--crontab FILE]... [--since 24h] [--record]\n\nReads cron's own log lines; executes nothing and changes nothing.")
 		fs.PrintDefaults()
@@ -116,6 +122,11 @@ func cmdShadow(args []string) int {
 		}
 	}
 
+	if *push {
+		if code := pushShadow(upf, *jpath, *upTimeout, loaded, lerr, reports); code != 0 {
+			return code
+		}
+	}
 	if *record {
 		store, err := journal.Open(*jpath)
 		if err != nil {
@@ -184,4 +195,45 @@ func readCronLogs(paths []string, since time.Time) ([]byte, []string, error) {
 		return nil, nil, fmt.Errorf("journalctl: %v", err)
 	}
 	return out, []string{"journalctl"}, nil
+}
+
+// pushShadow sends the inventory and the observed runs to tickd. Missed fire times are not
+// sent: tickd computes those itself from the inventory, and a "skipped" record would count
+// as an answer to the fire time and suppress its missed alert.
+func pushShadow(upf *uplinkFlags, jpath string, timeout time.Duration, loaded []loadedJob, lerr error, reports []shadow.JobReport) int {
+	cfg, ok, err := upf.config(jpath)
+	if err != nil {
+		return errorf("%v", err)
+	}
+	if !ok {
+		return errorf("--push needs --server (or %s)", EnvServer)
+	}
+	logf := func(f string, a ...any) { fmt.Fprintf(os.Stderr, "tick: "+f+"\n", a...) }
+	rep, err := newReporter(cfg, 0, logf)
+	if err != nil {
+		return errorf("%v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if lerr == nil { // an empty inventory after a read failure would delete every job on tickd
+		tz := localZoneName()
+		specs := make([]api.JobSpec, 0, len(loaded))
+		for _, lj := range loaded {
+			specs = append(specs, lj.jobSpec(cfg.Host, tz))
+		}
+		rep.pushInventory(ctx, specs)
+	}
+	var runs []api.Run
+	for _, rp := range reports {
+		for _, o := range rp.Runs {
+			runs = append(runs, shadow.ToRun(o, rp.Job.ID))
+		}
+	}
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].Started.Before(runs[j].Started) })
+	for _, r := range runs {
+		rep.Record(r)
+	}
+	rep.flush(ctx)
+	fmt.Printf("\npushed inventory and %d observed run(s) to %s as %s\n", len(runs), cfg.URL, cfg.Host)
+	return 0
 }

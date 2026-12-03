@@ -4,9 +4,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"sort"
+	"syscall"
 )
 
 // command is one subcommand. run receives the arguments after the subcommand name and returns the exit code.
@@ -20,28 +24,41 @@ var commands = map[string]command{}
 
 func register(c command) { commands[c.name] = c }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "tick: crontab-compatible cron with retries, logs and alerts\n\nusage: tick <command> [args]\n\ncommands:")
+// signalContext is canceled on SIGINT or SIGTERM. A var so tests can stop commands.
+var signalContext = func() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "tick: crontab-compatible cron with retries, logs and alerts\n\nusage: tick <command> [args]\n\ncommands:")
 	names := make([]string, 0, len(commands))
 	for n := range commands {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(os.Stderr, "  %-10s %s\n", n, commands[n].summary)
+		fmt.Fprintf(w, "  %-10s %s\n", n, commands[n].summary)
 	}
 }
 
-func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
+func main() { os.Exit(runMain(os.Args[1:], os.Stderr)) }
+
+// runMain dispatches to a subcommand and returns the exit code.
+func runMain(args []string, stderr io.Writer) int {
+	if len(args) < 1 {
+		usage(stderr)
+		return 2
 	}
-	c, ok := commands[os.Args[1]]
+	switch args[0] {
+	case "help", "-h", "-help", "--help":
+		usage(stderr)
+		return 0
+	}
+	c, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "tick: unknown command %q\n\n", os.Args[1])
-		usage()
-		os.Exit(2)
+		fmt.Fprintf(stderr, "tick: unknown command %q\n\n", args[0])
+		usage(stderr)
+		return 2
 	}
-	os.Exit(c.run(os.Args[2:]))
+	return c.run(args[1:])
 }

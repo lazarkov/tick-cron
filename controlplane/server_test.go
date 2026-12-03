@@ -352,7 +352,7 @@ func TestPingHeartbeats(t *testing.T) {
 	if len(f.open(t)) != 0 {
 		t.Fatal("success ping did not resolve")
 	}
-	f.expect(t, "GET", "/v1/ping/p-123", "", nil, 404, nil) // POST only
+	f.expect(t, "GET", "/v1/ping/p-123", "", nil, 405, nil) // POST only
 }
 
 func TestRemovedJobAlertsResolve(t *testing.T) {
@@ -366,5 +366,47 @@ func TestRemovedJobAlertsResolve(t *testing.T) {
 	f.expect(t, "PUT", "/v1/hosts/web1/jobs", tok, []api.JobSpec{}, 200, nil)
 	if len(f.open(t)) != 0 {
 		t.Fatal("removed job still has open alerts")
+	}
+}
+
+func TestWrongMethodOnKnownPath(t *testing.T) {
+	f := newAPI(t)
+	for _, tc := range []struct {
+		method, path, allow string
+	}{
+		{"GET", "/v1/runs", "POST"},
+		{"DELETE", "/v1/runs", "POST"},
+		{"GET", "/v1/hosts/web1/jobs", "PUT"},
+		{"POST", "/v1/hosts/web1/jobs", "PUT"},
+		{"GET", "/v1/ping/abc", "POST"},
+		{"GET", "/v1/ping/abc/start", "POST"},
+		{"POST", "/v1/jobs", "GET, HEAD"},
+		{"PUT", "/v1/jobs/x/runs", "GET, HEAD"},
+		{"DELETE", "/v1/alerts", "GET, HEAD"},
+		{"POST", "/healthz", "GET, HEAD"},
+	} {
+		req, _ := http.NewRequest(tc.method, f.srv.URL+tc.path, nil)
+		resp, err := f.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405: %s", tc.method, tc.path, resp.StatusCode, body)
+			continue
+		}
+		if got := resp.Header.Get("Allow"); got != tc.allow {
+			t.Errorf("%s %s: Allow = %q, want %q", tc.method, tc.path, got, tc.allow)
+		}
+		var e errorBody
+		if json.Unmarshal(body, &e) != nil || !strings.Contains(e.Error, "not allowed") {
+			t.Errorf("%s %s: body %s", tc.method, tc.path, body)
+		}
+	}
+	// Unknown paths stay 404 whatever the method.
+	for _, m := range []string{"GET", "POST", "DELETE"} {
+		f.expect(t, m, "/v1/nope", adminTok, nil, 404, nil)
+		f.expect(t, m, "/v1/hosts/web1/other", adminTok, nil, 404, nil)
 	}
 }

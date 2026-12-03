@@ -75,10 +75,33 @@ func NewServer(cfg ServerConfig) *Server {
 	m.HandleFunc("GET /v1/jobs/{id}/runs", s.admin(s.getRuns))
 	m.HandleFunc("GET /v1/alerts", s.admin(s.getAlerts))
 	m.HandleFunc("GET /v1/audit", s.admin(s.getAudit))
-	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "no such endpoint")
-	})
+	m.HandleFunc("/", s.notFound)
 	return s
+}
+
+// probeMethods are the methods tried when deciding between 404 and 405.
+var probeMethods = []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+
+// notFound is the catch-all. Because "/" matches every method, ServeMux never produces a 405
+// itself; so for a path some other method would route, answer 405 with an Allow header.
+func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
+	var allow []string
+	for _, m := range probeMethods {
+		if m == r.Method {
+			continue
+		}
+		probe := r.Clone(r.Context())
+		probe.Method = m
+		if _, pat := s.mux.Handler(probe); pat != "" && pat != "/" {
+			allow = append(allow, m)
+		}
+	}
+	if len(allow) > 0 {
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+		writeErr(w, http.StatusMethodNotAllowed, "method %s not allowed on %s", r.Method, r.URL.Path)
+		return
+	}
+	writeErr(w, http.StatusNotFound, "no such endpoint")
 }
 
 // ServeHTTP implements http.Handler: request size limit, then routing.

@@ -139,23 +139,23 @@ func TestContextCancel(t *testing.T) {
 func TestOverlapLockSkips(t *testing.T) {
 	s := testSpec(t, "sleep 0.5")
 	s.Lock = true
-	l := &Local{}
+	// OnStart fires once the first run's process is up, i.e. while it holds the lock.
+	// (Probing the lock from the test would race with the first run taking it.)
+	started := make(chan struct{}, 1)
+	l := &Local{OnStart: func(api.Run) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	var first api.Run
 	go func() { defer wg.Done(); first = l.Run(context.Background(), s, time.Now()) }()
-	// Wait until the first run holds the lock.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		unlock, err := acquireLock(LockPath(s.LockDir, s.JobID))
-		if err != nil {
-			break
-		}
-		unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("first run never took the lock")
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run never started")
 	}
 	second := l.Run(context.Background(), s, time.Now())
 	wg.Wait()

@@ -184,7 +184,10 @@ func TestFailedAlerts(t *testing.T) {
 		run  func(api.Run) api.Run
 		want string
 	}{
-		{"exit code", func(r api.Run) api.Run { r.Status, r.ExitCode, r.Reason = api.RunFailed, 2, "pg_dump: connection refused"; return r }, "exit code 2; pg_dump: connection refused"},
+		{"exit code", func(r api.Run) api.Run {
+			r.Status, r.ExitCode, r.Reason = api.RunFailed, 2, "pg_dump: connection refused"
+			return r
+		}, "exit code 2; pg_dump: connection refused"},
 		{"timeout", func(r api.Run) api.Run { r.Status = api.RunTimedOut; return r }, "timed out"},
 		{"assertion", func(r api.Run) api.Run {
 			r.Assertions = []api.AssertionResult{{Key: "expect.minsize", OK: false, Detail: "0 B < 1MB"}, {Key: "expect.file", OK: true}}

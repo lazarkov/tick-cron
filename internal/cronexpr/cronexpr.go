@@ -6,9 +6,9 @@
 // An expression has five fields, "minute hour day-of-month month day-of-week", or six
 // with a leading seconds field. Each field is a comma-separated list of elements:
 //
-//	*        every value          a        a single value
-//	a-b      inclusive range      */n      every n-th value of the full range
-//	a-b/n    every n-th in a-b    a/n      every n-th value from a to the field maximum
+//   - every value          a        a single value
+//     a-b      inclusive range      */n      every n-th value of the full range
+//     a-b/n    every n-th in a-b    a/n      every n-th value from a to the field maximum
 //
 // Months (jan-dec) and days of the week (sun-sat) may be given as case-insensitive
 // three-letter names, also inside ranges. Day-of-week 0 and 7 are both Sunday.
@@ -275,7 +275,7 @@ func parseField(expr string, spec fieldSpec, field string) (uint64, bool, error)
 					return fail(part, err.Error())
 				}
 				if lo > hi {
-					return fail(part, fmt.Sprintf("range %s is reversed (start > end)", rng))
+					return fail(part, fmt.Sprintf("range %s is reversed: cron does not wrap ranges (write %d-%d,%d-%d)", rng, lo, spec.max, spec.min, hi))
 				}
 			case hasStep:
 				hi = spec.max

@@ -30,11 +30,11 @@ func TestCorpus(t *testing.T) {
 
 	var (
 		filesWithEntries, entries, fiveField, sixField, keyword, reboot int
-		withAnnotations, withTZ, withStdin, errorsN, warningsN         int
-		userColumnHint                                                 int
-		reasons                                                        = map[string]int{}
-		warnReasons                                                    = map[string]int{}
-		sixFieldFiles                                                  = map[string]bool{}
+		withAnnotations, withTZ, withStdin, errorsN, warningsN          int
+		userColumnHint                                                  int
+		reasons                                                         = map[string]int{}
+		warnReasons                                                     = map[string]int{}
+		sixFieldFiles                                                   = map[string]bool{}
 	)
 	start := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
 	for _, path := range files {

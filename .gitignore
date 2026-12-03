@@ -1,0 +1,8 @@
+# Internal planning material (market, competitors, kill switch, business). Never commit.
+planning/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

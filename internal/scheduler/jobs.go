@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"tick/api"
 	"tick/internal/assert"
 	"tick/internal/executor"
 )
@@ -26,8 +27,14 @@ type Options struct {
 	Expect  map[string]string
 }
 
-// knownKeys are annotation keys that are valid but handled elsewhere (control plane).
-var knownKeys = map[string]bool{"alert": true, "late": true, "grace": true}
+// controlPlaneKeys are annotation keys that are valid but handled by the control plane.
+var controlPlaneKeys = func() map[string]bool {
+	m := map[string]bool{}
+	for _, k := range api.ControlPlaneAnnotationKeys {
+		m[k] = true
+	}
+	return m
+}()
 
 // ParseOptions reads annotations. Bad values fall back to the default and produce a warning;
 // unknown keys are warned about and otherwise ignored (never fatal).
@@ -42,40 +49,40 @@ func ParseOptions(ann map[string]string) (Options, []string) {
 	for _, k := range keys {
 		v := strings.TrimSpace(ann[k])
 		switch {
-		case k == "name":
+		case k == api.AnnotationName:
 			o.Name = v
-		case k == "retries":
+		case k == api.AnnotationRetries:
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 0 || n > 100 {
 				warns = append(warns, fmt.Sprintf("retries=%q: want a number 0-100; using 0", v))
 				continue
 			}
 			o.Retries = n
-		case k == "backoff", k == "timeout":
+		case k == api.AnnotationBackoff, k == api.AnnotationTimeout:
 			d, err := assert.ParseDuration(v)
 			if err != nil {
 				warns = append(warns, fmt.Sprintf("%s=%q: %v; ignored", k, v, err))
 				continue
 			}
-			if k == "backoff" {
+			if k == api.AnnotationBackoff {
 				o.Backoff = d
 			} else {
 				o.Timeout = d
 			}
-		case k == "lock", k == "catchup":
+		case k == api.AnnotationLock, k == api.AnnotationCatchUp:
 			b, err := strconv.ParseBool(v)
 			if err != nil {
 				warns = append(warns, fmt.Sprintf("%s=%q: want true or false; ignored", k, v))
 				continue
 			}
-			if k == "lock" {
+			if k == api.AnnotationLock {
 				o.Lock = b
 			} else {
 				o.CatchUp = b
 			}
 		case strings.HasPrefix(k, assert.Prefix):
 			// collected below
-		case knownKeys[k]:
+		case controlPlaneKeys[k]:
 		default:
 			warns = append(warns, fmt.Sprintf("unknown annotation %q ignored", k))
 		}

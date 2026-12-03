@@ -39,8 +39,15 @@ const (
 
 var order = []string{KeyExit, KeyFile, KeyNewer, KeyMinSize, KeyStdout}
 
+// Keys returns the canonical assertion keys, in evaluation order.
+func Keys() []string { return append([]string(nil), order...) }
+
+// KeyAliases are annotation spellings Extract normalizes to a canonical key.
+// ("expect.stdout=OK" means the same as "expect.stdout~=OK").
+var KeyAliases = map[string]string{"expect.stdout": KeyStdout, "expect.stdout~=": KeyStdout}
+
 // Extract returns the expect.* keys of an annotation map, with keys normalized
-// (so "expect.stdout~=" or "expect.stdout" both become "expect.stdout~") and quotes stripped.
+// (so "expect.stdout" becomes "expect.stdout~", see KeyAliases) and quotes stripped.
 // It returns nil if there are none.
 func Extract(annotations map[string]string) map[string]string {
 	var out map[string]string
@@ -57,8 +64,8 @@ func Extract(annotations map[string]string) map[string]string {
 }
 
 func normalizeKey(k string) string {
-	if strings.TrimRight(k, "~=") == "expect.stdout" {
-		return KeyStdout
+	if c, ok := KeyAliases[k]; ok {
+		return c
 	}
 	return k
 }

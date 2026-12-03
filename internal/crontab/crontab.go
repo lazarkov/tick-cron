@@ -50,6 +50,8 @@ import (
 	"strings"
 	"time"
 
+	"tick/api"
+	"tick/internal/assert"
 	"tick/internal/cronexpr"
 )
 
@@ -150,17 +152,21 @@ type File struct {
 	Entries []Entry
 }
 
-// KnownAnnotationKeys lists the "# tick:" keys Tick understands. Parse warns about
-// other keys (and keeps them). Packages that add keys should register them here in
-// an init function.
-var KnownAnnotationKeys = map[string]bool{
-	"name": true, "retries": true, "backoff": true, "timeout": true, "lock": true,
-	"alert": true, "late": true, "grace": true, "jitter": true, "catchup": true,
-	"disabled": true, "tags": true,
-	"expect.file": true, "expect.newer": true, "expect.minsize": true, "expect.maxsize": true,
-	"expect.exit": true, "expect.stdout~": true, "expect.stdout!~": true,
-	"expect.stderr~": true, "expect.stderr!~": true,
-}
+// KnownAnnotationKeys lists the "# tick:" keys Tick consumes: the agent's and the control
+// plane's (package api) plus the assertion keys and their aliases (package assert). Parse warns
+// about other keys (and keeps them).
+var KnownAnnotationKeys = func() map[string]bool {
+	m := map[string]bool{}
+	for _, ks := range [][]string{api.AgentAnnotationKeys, api.ControlPlaneAnnotationKeys, assert.Keys()} {
+		for _, k := range ks {
+			m[k] = true
+		}
+	}
+	for k := range assert.KeyAliases {
+		m[k] = true
+	}
+	return m
+}()
 
 // KindForPath returns System for /etc/crontab and files directly in /etc/cron.d,
 // and User otherwise.

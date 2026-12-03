@@ -60,6 +60,7 @@ type Scheduler struct {
 
 	mu      sync.Mutex
 	planner *Planner
+	reload  chan []Job
 }
 
 func (s *Scheduler) logf(format string, args ...any) {
@@ -93,25 +94,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	if s.Host == "" {
 		s.Host, _ = os.Hostname()
 	}
-	byID := make(map[string]*Job, len(s.Jobs))
-	var plan []PlanJob
-	last := map[string]time.Time{}
-	for i := range s.Jobs {
-		j := &s.Jobs[i]
-		if _, dup := byID[j.ID]; dup {
-			s.logf("scheduler: duplicate job ID %q: later entry ignored", j.ID)
-			continue
-		}
-		byID[j.ID] = j
-		plan = append(plan, PlanJob{ID: j.ID, Schedule: j.Schedule, CatchUp: j.CatchUp})
-		if s.History != nil && j.Schedule != nil {
-			if t := s.History(j.ID); !t.IsZero() {
-				last[j.ID] = t
-			}
-		}
-	}
-	p := NewPlanner(plan, start, last)
-	p.JumpThreshold, p.BackwardReset = s.JumpThreshold, s.BackwardReset
+	byID, p := s.build(s.Jobs, start, nil)
 	s.mu.Lock()
 	s.planner = p
 	s.mu.Unlock()
@@ -180,8 +163,72 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			s.drain(&wg, cancelJobs)
 			return ctx.Err()
 		case <-clk.After(sleep):
+		case jobs := <-s.reloadCh():
+			// Running jobs keep running; fire times already handled are not repeated.
+			now := clk.Now()
+			s.mu.Lock()
+			s.Jobs = jobs
+			byID, p = s.build(jobs, now, p)
+			s.planner = p
+			s.mu.Unlock()
+			s.logf("scheduler: reloaded %d job(s)", len(byID))
 		}
 	}
+}
+
+// Reload replaces the job set of a running scheduler (e.g. after a crontab edit) without
+// interrupting running jobs. @reboot jobs are not run again. It blocks until Run picks it up.
+func (s *Scheduler) Reload(ctx context.Context, jobs []Job) error {
+	select {
+	case s.reloadCh() <- jobs:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Scheduler) reloadCh() chan []Job {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reload == nil {
+		s.reload = make(chan []Job)
+	}
+	return s.reload
+}
+
+// build indexes jobs and makes a planner. Fire times already handled by prev (if any) or
+// recorded in History are not repeated.
+func (s *Scheduler) build(jobs []Job, now time.Time, prev *Planner) (map[string]*Job, *Planner) {
+	byID := make(map[string]*Job, len(jobs))
+	var plan []PlanJob
+	last := map[string]time.Time{}
+	for i := range jobs {
+		j := &jobs[i]
+		if _, dup := byID[j.ID]; dup {
+			s.logf("scheduler: duplicate job ID %q: later entry ignored", j.ID)
+			continue
+		}
+		byID[j.ID] = j
+		plan = append(plan, PlanJob{ID: j.ID, Schedule: j.Schedule, CatchUp: j.CatchUp})
+		if j.Schedule == nil {
+			continue
+		}
+		var t time.Time
+		if s.History != nil {
+			t = s.History(j.ID)
+		}
+		if prev != nil {
+			if lf := prev.LastFired(j.ID); lf.After(t) {
+				t = lf
+			}
+		}
+		if !t.IsZero() {
+			last[j.ID] = t
+		}
+	}
+	p := NewPlanner(plan, now, last)
+	p.JumpThreshold, p.BackwardReset = s.JumpThreshold, s.BackwardReset
+	return byID, p
 }
 
 func (s *Scheduler) drain(wg *sync.WaitGroup, cancel context.CancelFunc) {

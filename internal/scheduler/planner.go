@@ -231,3 +231,13 @@ func (p *Planner) NextFire(id string) time.Time {
 	}
 	return time.Time{}
 }
+
+// LastFired is the latest fire time job id dispatched or accounted for (zero if none).
+func (p *Planner) LastFired(id string) time.Time {
+	for _, j := range p.jobs {
+		if j.ID == id {
+			return j.lastFired
+		}
+	}
+	return time.Time{}
+}

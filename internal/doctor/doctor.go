@@ -150,7 +150,7 @@ func (r *Report) checkPATH() {
 	var only []string
 	for _, d := range shellDirs {
 		if !contains(cronDirs, d) {
-			only = append(only, d)
+			only = appendUnique(only, d)
 		}
 	}
 	if len(only) > 0 {

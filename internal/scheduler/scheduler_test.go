@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -424,5 +425,39 @@ func TestRebootOnceWithoutBootID(t *testing.T) {
 	f := RebootOnce(filepath.Join(t.TempDir(), "b"), func() (string, error) { return "", os.ErrNotExist })
 	if !f() || !f() {
 		t.Fatal("without a boot ID @reboot should run on every start")
+	}
+}
+
+func TestSchedulerReload(t *testing.T) {
+	clk := newFakeClock(base)
+	fx := &fakeExec{}
+	s := &Scheduler{
+		Jobs:  []Job{{ID: "m", Schedule: every(time.Minute), Spec: executor.Spec{JobID: "m"}}},
+		Exec:  fx,
+		Clock: clk,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- s.Run(ctx) }()
+	clk.waitBlocked(t)
+	clk.Set(base.Add(30 * time.Second)) // m@10:01:00
+	clk.waitBlocked(t)
+	// Reload within the same minute, adding a job: m@10:01 must not fire again.
+	if err := s.Reload(ctx, []Job{
+		{ID: "m", Schedule: every(time.Minute), Spec: executor.Spec{JobID: "m"}},
+		{ID: "n", Schedule: every(time.Minute), Spec: executor.Spec{JobID: "n"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk.waitBlocked(t)
+	clk.Set(base.Add(90 * time.Second)) // 10:02:00
+	clk.waitBlocked(t)
+	cancel()
+	<-done
+	calls := fx.snapshot()
+	sort.Strings(calls)
+	// n is new and the clock sits exactly on 10:01:00, so it fires then too; m does not repeat.
+	if got := strings.Join(calls, ","); got != "m@10:01:00,m@10:02:00,n@10:01:00,n@10:02:00" {
+		t.Fatalf("calls = %s", got)
 	}
 }

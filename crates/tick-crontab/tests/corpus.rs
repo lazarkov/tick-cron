@@ -147,7 +147,7 @@ fn corpus() {
     );
 
     if files.len() == 775 {
-        // The numbers of the Go implementation (go test ./internal/crontab -run TestCorpus -v).
+        // The numbers the Go implementation reported on this corpus before it was removed.
         assert_eq!(
             (
                 files_with_entries,

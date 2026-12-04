@@ -12,6 +12,7 @@ rust-version = "1.85"
 # only add here when two or more crates need the same version.
 [workspace.dependencies]
 tick-api = { path = "crates/tick-api" }
+tick-cronexpr = { path = "crates/tick-cronexpr" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiff = { version = "0.2", features = ["serde"] }

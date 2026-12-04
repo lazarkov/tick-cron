@@ -1,36 +1,44 @@
-# Verification only: nothing here starts a server or binds a port.
-GO       ?= go
-FUZZTIME ?= 10s
-FUZZ     := ./internal/cronexpr:FuzzParse ./internal/crontab:FuzzParse ./internal/assert:FuzzParseSize \
-            ./internal/shadow:FuzzFeed ./internal/doctor:FuzzCommandWords
+# Verification only: nothing here starts a server or binds a fixed port.
+CARGO        ?= cargo
+# Property-test cases per proptest for fuzz-short (the default runs use 256-512).
+FUZZ_CASES   ?= 20000
+FUZZ_CRATES  := tick-cronexpr tick-crontab tick-assert tick-shadow tick-doctor tick-journal
+# cargo llvm-cov needs llvm tools matching rustc's LLVM; Homebrew's llvm by default.
+LLVM_PREFIX  ?= $(firstword $(wildcard /opt/homebrew/opt/llvm@23 /opt/homebrew/opt/llvm /usr/local/opt/llvm))
+ifneq ($(LLVM_PREFIX),)
+export LLVM_COV      ?= $(LLVM_PREFIX)/bin/llvm-cov
+export LLVM_PROFDATA ?= $(LLVM_PREFIX)/bin/llvm-profdata
+endif
 
-.PHONY: all test race cover vet fmt fuzz-short build
+.PHONY: all build release test cover lint fmt clippy fuzz-short smoke
 
-all: vet test
+all: lint test
+
+build:
+	$(CARGO) build --workspace
+
+release:
+	$(CARGO) build --release
 
 test:
-	$(GO) test ./...
+	$(CARGO) test --workspace
 
-race:
-	$(GO) test -race ./...
-
-# Per-package coverage with -race; fails below 85% (cmd/*: 75%). See scripts/coverage.sh.
+# Per-crate line coverage; fails below 85% (tick-cli, tickd: 75%). See scripts/coverage.sh.
 cover:
 	./scripts/coverage.sh
 
-vet: fmt
-	$(GO) vet ./...
+lint: fmt clippy
 
 fmt:
-	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+	$(CARGO) fmt --all -- --check
 
-# Every fuzz target for FUZZTIME each (default 10s).
+clippy:
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+
+# The property tests with FUZZ_CASES cases each, optimized.
 fuzz-short:
-	@set -e; for t in $(FUZZ); do \
-		pkg=$${t%%:*}; fn=$${t##*:}; \
-		echo "fuzz $$pkg $$fn ($(FUZZTIME))"; \
-		$(GO) test $$pkg -run '^$$' -fuzz "^$$fn$$" -fuzztime $(FUZZTIME); \
-	done
+	PROPTEST_CASES=$(FUZZ_CASES) $(CARGO) test --release $(addprefix -p ,$(FUZZ_CRATES))
 
-build:
-	$(GO) build ./...
+# The release binaries on the bundled fixtures and a throwaway journal.
+smoke: release
+	./scripts/smoke.sh

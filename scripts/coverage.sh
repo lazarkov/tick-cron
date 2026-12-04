@@ -1,49 +1,68 @@
 #!/usr/bin/env bash
-# Runs the tests with the race detector and statement coverage, prints per-package coverage,
-# and fails if any package with code is below its threshold.
+# Line coverage per crate with cargo llvm-cov. Each crate is measured with its own tests only
+# (cargo llvm-cov -p <crate>), counting the lines of its own src/ minus test-only modules, and
+# the script fails if a library crate is below MIN_COVER or a binary crate (tick-cli, tickd)
+# below MIN_COVER_BIN.
 #
-#   MIN_COVER      threshold for library packages (default 85)
-#   MIN_COVER_CMD  threshold for cmd/* packages   (default 75)
-#   COVER_OUT      combined profile (default coverage.out; view with go tool cover -html)
-#   RACE           set to 0 to skip -race
+#   MIN_COVER      threshold for library crates (default 85)
+#   MIN_COVER_BIN  threshold for tick-cli and tickd (default 75)
+#   CRATES         space-separated subset to measure (default: every crate in crates/)
+#   LLVM_COV, LLVM_PROFDATA  llvm tools matching rustc's LLVM (e.g. Homebrew llvm)
+#
+# Needs cargo-llvm-cov and jq.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 min_lib=${MIN_COVER:-85}
-min_cmd=${MIN_COVER_CMD:-75}
-out=${COVER_OUT:-coverage.out}
-log="${out%.out}.log" # full go test output, kept for inspection
-race=-race
-[[ "${RACE:-1}" == 0 ]] && race=
+min_bin=${MIN_COVER_BIN:-75}
+# Test-only code inside src/ (cargo llvm-cov already skips tests/ and src/tests.rs).
+ignore='(^|/)(tests|e2e_tests|[a-z_]+_tests|testsupport|testutil)\.rs$|/tests/'
 
-if ! go test $race -covermode=atomic -coverprofile="$out" ./... >"$log" 2>&1; then
-	cat "$log"
-	echo "coverage: tests failed" >&2
-	exit 1
+# Homebrew's llvm when the tools are not configured (rustup's llvm-tools-preview also works).
+if [[ -z "${LLVM_COV:-}" ]]; then
+	for prefix in /opt/homebrew/opt/llvm@23 /opt/homebrew/opt/llvm /usr/local/opt/llvm; do
+		if [[ -x $prefix/bin/llvm-cov ]]; then
+			export LLVM_COV=$prefix/bin/llvm-cov LLVM_PROFDATA=$prefix/bin/llvm-profdata
+			break
+		fi
+	done
 fi
 
-module=$(go list -m)
+crates=${CRATES:-$(for d in crates/*/; do basename "$d"; done)}
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+
 fail=0
-printf '%-36s %8s %6s\n' PACKAGE COVERAGE MIN
-while IFS= read -r line; do
-	# "ok  	tick/x	0.5s	coverage: 91.2% of statements" or "	tick/x		coverage: 0.0% of statements"
-	pkg=$(awk -v mod="$module" '{for (i = 1; i <= NF; i++) if ($i == mod || index($i, mod "/") == 1) { print $i; exit }}' <<<"$line")
-	pct=$(sed -nE 's/.*coverage: ([0-9.]+)% of statements.*/\1/p' <<<"$line")
-	[[ -z "$pkg" || -z "$pct" ]] && continue
+total_lines=0
+total_covered=0
+printf '%-20s %7s %7s %8s %5s\n' CRATE LINES COVERED COVERAGE MIN
+for c in $crates; do
 	min=$min_lib
-	[[ "$pkg" == "$module"/cmd/* ]] && min=$min_cmd
+	[[ "$c" == tick-cli || "$c" == tickd ]] && min=$min_bin
+	if ! json=$(cargo llvm-cov -p "$c" --json --summary-only --ignore-filename-regex "$ignore" 2>"$log"); then
+		cat "$log" >&2
+		echo "coverage: tests of $c failed" >&2
+		exit 1
+	fi
+	read -r lines covered < <(jq -r --arg dir "/crates/$c/src/" '
+		[.data[0].files[] | select(.filename | contains($dir)) | .summary.lines]
+		| "\(map(.count) | add // 0) \(map(.covered) | add // 0)"' <<<"$json")
+	if [[ "$lines" == 0 ]]; then
+		pct=100.0
+	else
+		pct=$(awk -v c="$covered" -v l="$lines" 'BEGIN { printf "%.1f", 100 * c / l }')
+	fi
 	status=ok
 	if awk -v p="$pct" -v m="$min" 'BEGIN { exit !(p < m) }'; then
 		status=LOW
 		fail=1
 	fi
-	printf '%-36s %7s%% %5s%%  %s\n' "$pkg" "$pct" "$min" "$status"
-done < <(grep 'coverage: ' "$log")
-# Packages without statements (tick/api: types and constants only) print no coverage line;
-# packages with code but no tests print "coverage: 0.0%" and fail above.
-total=$(go tool cover -func="$out" | awk '/^total:/ { print $3 }')
-echo "total: $total (profile: $out)"
+	printf '%-20s %7d %7d %7s%% %4s%%  %s\n' "$c" "$lines" "$covered" "$pct" "$min" "$status"
+	total_lines=$((total_lines + lines))
+	total_covered=$((total_covered + covered))
+done
+awk -v c="$total_covered" -v l="$total_lines" 'BEGIN { printf "total: %d/%d lines, %.1f%%\n", c, l, (l ? 100 * c / l : 100) }'
 if [[ $fail != 0 ]]; then
-	echo "coverage: some packages are below their threshold" >&2
+	echo "coverage: some crates are below their threshold" >&2
 	exit 1
 fi

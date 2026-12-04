@@ -1,0 +1,33 @@
+[package]
+name = "tick-cli"
+description = "The Tick agent CLI: exec, run, logs, status, doctor, shadow (validate and next via tick-crontab)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tick_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tick"
+path = "src/main.rs"
+
+[dependencies]
+tick-api.workspace = true
+tick-assert.workspace = true
+tick-executor.workspace = true
+tick-journal.workspace = true
+tick-scheduler.workspace = true
+tick-doctor.workspace = true
+tick-shadow.workspace = true
+jiff.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+crossbeam-channel.workspace = true
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+regex.workspace = true

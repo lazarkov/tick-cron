@@ -1553,9 +1553,13 @@ dependencies = [
  "jiff",
  "proptest",
  "regex",
+ "serde_json",
  "tempfile",
  "tick-api",
+ "tick-assert",
+ "tick-controlplane",
  "tick-cronexpr",
+ "tick-scheduler",
 ]
 
 [[package]]

@@ -12,6 +12,11 @@ tick-cronexpr.workspace = true
 
 [dev-dependencies]
 tick-api.workspace = true
+# The annotation drift test exercises every consumer of a `# tick:` key.
+tick-assert.workspace = true
+tick-scheduler.workspace = true
+tick-controlplane.workspace = true
+serde_json.workspace = true
 proptest = "1"
 regex = "1"
 tempfile = "3"

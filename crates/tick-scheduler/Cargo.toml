@@ -1,0 +1,18 @@
+[package]
+name = "tick-scheduler"
+description = "Tick's tick loop: due jobs to the executor, the catch-up policy, @reboot once per boot."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tick-api.workspace = true
+tick-assert.workspace = true
+tick-executor.workspace = true
+jiff.workspace = true
+sha1.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

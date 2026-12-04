@@ -1,0 +1,28 @@
+[package]
+name = "tick-controlplane"
+description = "Tick control plane (tickd) library: HTTP API, expected-schedule engine, alert notifier, stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tick-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+http-body-util = "0.1"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+rand = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

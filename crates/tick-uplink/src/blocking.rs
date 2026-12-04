@@ -52,6 +52,30 @@ impl BlockingClient {
         self.rt.block_on(self.client.flush())
     }
 
+    /// See [`Client::push_inventory_cancellable`].
+    pub fn push_inventory_cancellable(
+        &self,
+        jobs: Vec<JobSpec>,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        self.rt
+            .block_on(self.client.push_inventory_cancellable(jobs, cancel))
+    }
+
+    /// See [`Client::flush_cancellable`].
+    pub fn flush_cancellable(&self, cancel: &CancellationToken) -> Result<(), Error> {
+        self.rt.block_on(self.client.flush_cancellable(cancel))
+    }
+
+    /// Runs [`Client::run`] on the calling thread until `cancel` fires (the delivery itself
+    /// runs on the runtime thread).
+    pub fn run(&self, interval: Duration, cancel: CancellationToken) {
+        let c = self.client.clone();
+        let _ = self
+            .rt
+            .block_on(self.rt.spawn(async move { c.run(interval, cancel).await }));
+    }
+
     /// See [`Client::pending`].
     pub fn pending(&self) -> Result<usize, Error> {
         self.client.pending()

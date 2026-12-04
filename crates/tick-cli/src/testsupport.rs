@@ -179,7 +179,7 @@ impl CrontabParser for MiniParser {
         Ok(Compiled::Schedule(Arc::new(MiniSchedule {
             minutes,
             hours,
-            tz: tz.cloned().unwrap_or_else(TimeZone::system),
+            tz: tz.cloned().unwrap_or_else(tick_cronexpr::local),
         })))
     }
 }
@@ -518,7 +518,8 @@ pub fn shadow_log_text() -> String {
     let line = |t: Timestamp, pid: u32, user: &str, cmd: &str| {
         format!(
             "{} web1 CRON[{pid}]: ({user}) CMD ({cmd})\n",
-            t.to_zoned(TimeZone::system()).strftime("%b %e %H:%M:%S")
+            t.to_zoned(tick_cronexpr::local())
+                .strftime("%b %e %H:%M:%S")
         )
     };
     line(t1, 100, &user, "/opt/report.sh")

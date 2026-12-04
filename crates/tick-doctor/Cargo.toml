@@ -3,6 +3,7 @@ name = "tick-doctor"
 description = "Diagnoses \"works in my shell, not in cron\": runs a command in a cron-like and a login-shell environment and explains the differences."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

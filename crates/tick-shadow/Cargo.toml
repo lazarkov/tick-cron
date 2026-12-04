@@ -3,6 +3,7 @@ name = "tick-shadow"
 description = "Tick's zero-edit mode: parse cron's own syslog/journal lines into observed runs and find missed fire times."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

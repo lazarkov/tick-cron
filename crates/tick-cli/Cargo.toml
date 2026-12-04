@@ -3,6 +3,7 @@ name = "tick-cli"
 description = "The Tick agent CLI: exec, run, logs, status, doctor, shadow (validate and next via tick-crontab)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lib]
@@ -21,6 +22,9 @@ tick-journal.workspace = true
 tick-scheduler.workspace = true
 tick-doctor.workspace = true
 tick-shadow.workspace = true
+tick-cronexpr.workspace = true
+tick-crontab.workspace = true
+tick-uplink.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 sha1.workspace = true

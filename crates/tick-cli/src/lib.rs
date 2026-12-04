@@ -362,7 +362,9 @@ pub fn status_str(s: tick_api::RunStatus) -> &'static str {
 
 /// Formats `t` in the local zone with a strftime layout.
 pub fn local_time(t: Timestamp, layout: &str) -> String {
-    t.to_zoned(TimeZone::system()).strftime(layout).to_string()
+    t.to_zoned(tick_cronexpr::local())
+        .strftime(layout)
+        .to_string()
 }
 
 #[cfg(test)]

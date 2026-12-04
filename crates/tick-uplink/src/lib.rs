@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tick_api::{JobSpec, RunEvent};
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 
 mod blocking;
 pub use blocking::BlockingClient;
+pub use tokio_util::sync::CancellationToken;
 
 /// Events per `POST /v1/runs` (default).
 pub const DEFAULT_BATCH_SIZE: usize = 100;
@@ -333,10 +333,20 @@ impl Client {
     /// Replaces this host's job inventory on tickd. If tickd is unreachable the inventory is
     /// spooled (latest wins) and the error is [`Error::Spooled`].
     pub async fn push_inventory(&self, jobs: Vec<JobSpec>) -> Result<(), Error> {
+        self.push_inventory_cancellable(jobs, &CancellationToken::new())
+            .await
+    }
+
+    /// [`Client::push_inventory`] that gives up (spooling the inventory) when `cancel` fires.
+    pub async fn push_inventory_cancellable(
+        &self,
+        jobs: Vec<JobSpec>,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         let c = &self.inner;
         let _op = c.op.lock().await;
         let path = c.spool_dir.join(INVENTORY_FILE);
-        match self.send_inventory(&jobs, &CancellationToken::new()).await {
+        match self.send_inventory(&jobs, cancel).await {
             Ok(()) => {
                 if let Err(e) = fs::remove_file(&path)
                     && e.kind() != io::ErrorKind::NotFound

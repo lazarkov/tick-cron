@@ -2,6 +2,7 @@
 name = "tick-cronexpr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Cron schedule expressions compatible with cronie/vixie cron, with seconds, time zones and cronie's DST rules"
 

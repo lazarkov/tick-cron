@@ -5,7 +5,6 @@ use crate::jobs::{LoadedJob, load_jobs, sort_loaded, sources_from_flags};
 use crate::uplink::{ENV_SERVER, Reporter, add_uplink_flags, local_zone_name, uplink_config};
 use crate::{App, journal_flag, local_time, parse_since};
 use jiff::Timestamp;
-use jiff::tz::TimeZone;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,7 +80,7 @@ pub fn cmd_shadow(app: &App, args: &[String]) -> i32 {
         return 2;
     }
     let now = Timestamp::now();
-    let tz = TimeZone::system();
+    let tz = tick_cronexpr::local();
     let from = match parse_since(&fs.get_str("since"), now, &tz) {
         Ok(f) => f.unwrap_or(Timestamp::MIN),
         Err(e) => return app.errorf(&e),

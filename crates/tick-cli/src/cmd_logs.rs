@@ -38,7 +38,7 @@ pub fn cmd_logs(app: &App, args: &[String]) -> i32 {
     match parse_since(
         &fs.get_str("since"),
         jiff::Timestamp::now(),
-        &jiff::tz::TimeZone::system(),
+        &tick_cronexpr::local(),
     ) {
         Ok(s) => q.since = s,
         Err(e) => return app.errorf(&e),

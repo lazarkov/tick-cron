@@ -311,7 +311,7 @@ pub fn local_zone_name(app: &App) -> String {
                 .map_err(|e| e.to_string())
         },
         &|p| std::fs::read(p).map_err(|e| e.to_string()),
-        Some(&TimeZone::system()),
+        Some(&tick_cronexpr::local()),
     )
 }
 

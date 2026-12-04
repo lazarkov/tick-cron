@@ -86,7 +86,7 @@ fn shell_command_quoting() {
 
 #[test]
 fn parse_since_forms() {
-    let tz = TimeZone::system();
+    let tz = tick_cronexpr::local();
     let now = jiff::civil::date(2026, 12, 3)
         .at(12, 0, 0, 0)
         .to_zoned(tz.clone())
@@ -352,7 +352,7 @@ fn load_jobs_with_real_parser() {
     assert_eq!(db.opts.retries, 3);
     assert!(db.opts.catch_up);
     assert_eq!(db.opts.expect.len(), 3);
-    let tz = TimeZone::system();
+    let tz = tick_cronexpr::local();
     let from = jiff::civil::date(2026, 12, 3)
         .at(12, 0, 0, 0)
         .to_zoned(tz.clone())
@@ -1409,10 +1409,18 @@ fn run_main_dispatch() {
             "usage lacks {name}"
         );
     }
-    // next and validate belong to tick-crontab: here they reach the integration stubs.
-    assert_eq!(run_main(&t.app, &s(&["next", "0 12 * * *", "-n", "1"])), 1);
-    assert_eq!(run_main(&t.app, &s(&["validate", "x"])), 1);
-    assert!(t.err_text().contains("tick next: not linked yet"));
+    // next and validate are tick-crontab's.
+    assert_eq!(run_main(&t.app, &s(&["next", "0 12 * * *", "-n", "1"])), 0);
+    assert!(t.take_out().contains(":00:00"));
+    assert_eq!(
+        run_main(&t.app, &s(&["validate", "/nonexistent/crontab"])),
+        1
+    );
+    assert!(
+        t.err_text().contains("/nonexistent/crontab"),
+        "{}",
+        t.err_text()
+    );
     // The external mains get the app's streams.
     let mut t2 = TestApp::new();
     t2.app.next = Arc::new(|args, out, _err, inp| {

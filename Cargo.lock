@@ -1504,11 +1504,14 @@ dependencies = [
  "tempfile",
  "tick-api",
  "tick-assert",
+ "tick-cronexpr",
+ "tick-crontab",
  "tick-doctor",
  "tick-executor",
  "tick-journal",
  "tick-scheduler",
  "tick-shadow",
+ "tick-uplink",
 ]
 
 [[package]]
@@ -1527,6 +1530,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tick-api",
+ "tick-cronexpr",
  "tokio",
  "tokio-util",
  "tower",

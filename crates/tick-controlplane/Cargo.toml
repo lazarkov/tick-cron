@@ -3,10 +3,12 @@ name = "tick-controlplane"
 description = "Tick control plane (tickd) library: HTTP API, expected-schedule engine, alert notifier, stores"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 tick-api.workspace = true
+tick-cronexpr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true

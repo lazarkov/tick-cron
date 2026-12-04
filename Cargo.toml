@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.88"
 
 # Shared pins. Crates may add their own dependencies in their own Cargo.toml;
 # only add here when two or more crates need the same version.
@@ -23,6 +23,9 @@ tick-journal = { path = "crates/tick-journal" }
 tick-scheduler = { path = "crates/tick-scheduler" }
 tick-doctor = { path = "crates/tick-doctor" }
 tick-shadow = { path = "crates/tick-shadow" }
+tick-crontab = { path = "crates/tick-crontab" }
+tick-uplink = { path = "crates/tick-uplink" }
+tick-controlplane = { path = "crates/tick-controlplane" }
 regex = "1"
 sha1 = "0.10"
 crossbeam-channel = "0.5"

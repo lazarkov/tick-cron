@@ -1,5 +1,5 @@
-//! Production [`NextFire`] backed by `tick-cronexpr`. This is the one integration point with the
-//! cron-expression crate; everything else in the control plane only sees [`NextFire`].
+//! Production [`NextFire`] backed by `tick-cronexpr`, the only place the control plane uses
+//! the cron-expression crate; everything else only sees [`NextFire`].
 //!
 //! A job with timezone `""` is evaluated in the default zone (UTC unless configured): the
 //! control plane does not know each host's local zone, so agents should send an IANA zone.
@@ -7,9 +7,6 @@ use crate::duration::go_quote;
 use crate::schedule::{NextFire, ScheduleError};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-
-/// Marker in the error returned while `tick-cronexpr` is not wired in yet; tests skip on it.
-pub const NOT_IMPLEMENTED: &str = "cron expressions not implemented: tick-cronexpr is not linked";
 
 /// The production scheduler.
 #[derive(Debug, Clone)]
@@ -50,24 +47,17 @@ impl NextFire for CronNextFire {
     }
 }
 
-// TODO(merge tick-cronexpr): add `tick-cronexpr = { path = "../tick-cronexpr" }` to this
-// crate's Cargo.toml and replace the body below with:
-//
-//     let opts = tick_cronexpr::Options { location: loc, seconds: false };
-//     match tick_cronexpr::parse(schedule, &opts) {
-//         Err(tick_cronexpr::ParseError::Reboot) => Ok(None), // @reboot: no periodic fire time
-//         Err(e) => Err(ScheduleError(e.to_string())),
-//         Ok(expr) => Ok(expr.next(after)), // None: a date that never comes
-//     }
-//
-// (If `Reboot` turns out to be an `Expression` variant rather than an error, map it to Ok(None)
-// in the Ok arm instead.) Then `cron_adapter::tests::with_cronexpr` stops skipping itself.
 fn parse_and_next(
-    _schedule: &str,
-    _loc: TimeZone,
-    _after: Timestamp,
+    schedule: &str,
+    loc: TimeZone,
+    after: Timestamp,
 ) -> Result<Option<Timestamp>, ScheduleError> {
-    Err(ScheduleError(NOT_IMPLEMENTED.into()))
+    // Go's default options: an optional seconds field is accepted.
+    match tick_cronexpr::parse(schedule, &tick_cronexpr::Options::in_zone(loc)) {
+        Err(e) if e.is_reboot() => Ok(None), // @reboot: no periodic fire time
+        Err(e) => Err(ScheduleError(e.to_string())),
+        Ok(expr) => Ok(expr.next(after)), // None: a date that never comes
+    }
 }
 
 #[cfg(test)]
@@ -87,16 +77,10 @@ mod tests {
         assert!(err.0.contains("Mars/Olympus"), "{err}");
     }
 
-    // Port of TestCronSchedulerWithCronexpr; skips itself until tick-cronexpr is linked.
+    // Port of TestCronSchedulerWithCronexpr.
     #[test]
     fn with_cronexpr() {
         let cs = CronNextFire::default();
-        if let Err(e) = cs.next("* * * * *", "", t0())
-            && e.0.contains("not implemented")
-        {
-            eprintln!("skipped: tick-cronexpr not linked on this branch");
-            return;
-        }
         let at: Timestamp = "2026-03-01T03:00:00Z".parse().unwrap();
         assert_eq!(
             cs.next("0 2 * * *", "", at).unwrap(),

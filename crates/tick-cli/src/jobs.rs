@@ -213,7 +213,7 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
             } else {
                 let mut tz = None;
                 if !lj.entry.timezone.is_empty() {
-                    match jiff::tz::db().get(&lj.entry.timezone) {
+                    match tick_cronexpr::load_location(&lj.entry.timezone) {
                         Ok(z) => tz = Some(z),
                         Err(_) => {
                             let z = &lj.entry.timezone;

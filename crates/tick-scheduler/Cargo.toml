@@ -3,6 +3,7 @@ name = "tick-scheduler"
 description = "Tick's tick loop: due jobs to the executor, the catch-up policy, @reboot once per boot."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

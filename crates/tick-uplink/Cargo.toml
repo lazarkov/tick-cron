@@ -3,6 +3,7 @@ name = "tick-uplink"
 description = "Agent-side batched client for tickd with retry, backoff and an on-disk spool"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -18,7 +19,7 @@ rand = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tick-controlplane = { path = "../tick-controlplane" }
+tick-controlplane.workspace = true
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

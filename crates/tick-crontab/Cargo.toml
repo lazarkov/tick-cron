@@ -1,0 +1,16 @@
+[package]
+name = "tick-crontab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Crontab file parser (cronie semantics) and the tick validate / tick next commands"
+
+[dependencies]
+jiff.workspace = true
+tick-cronexpr.workspace = true
+
+[dev-dependencies]
+tick-api.workspace = true
+proptest = "1"
+regex = "1"
+tempfile = "3"

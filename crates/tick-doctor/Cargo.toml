@@ -1,0 +1,17 @@
+[package]
+name = "tick-doctor"
+description = "Diagnoses \"works in my shell, not in cron\": runs a command in a cron-like and a login-shell environment and explains the differences."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tick-api.workspace = true
+tick-executor.workspace = true
+tick-assert.workspace = true
+jiff.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

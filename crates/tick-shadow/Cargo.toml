@@ -1,0 +1,17 @@
+[package]
+name = "tick-shadow"
+description = "Tick's zero-edit mode: parse cron's own syslog/journal lines into observed runs and find missed fire times."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tick-api.workspace = true
+tick-assert.workspace = true
+jiff.workspace = true
+regex.workspace = true
+sha1.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -10,3 +10,4 @@ coverage.out
 coverage.log
 /tick
 /tickd
+target/

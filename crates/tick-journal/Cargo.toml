@@ -1,0 +1,16 @@
+[package]
+name = "tick-journal"
+description = "The Tick agent's local run journal (SQLite, WAL) with retention."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tick-api.workspace = true
+jiff.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

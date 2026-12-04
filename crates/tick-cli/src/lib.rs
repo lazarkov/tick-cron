@@ -368,4 +368,6 @@ pub fn local_time(t: Timestamp, layout: &str) -> String {
 }
 
 #[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
 mod tests;

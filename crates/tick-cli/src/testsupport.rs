@@ -1,13 +1,16 @@
 //! Test helpers: a small crontab parser standing in for `tick-crontab`/`tick-cronexpr`, an `App`
 //! with captured I/O and an injected environment, an in-memory control plane behind the
 //! [`Uplink`] trait, and a fake clock.
+use crate::cmd_run::Daemon;
 use crate::crontab::{Compiled, CrontabFile, CrontabParser, Diagnostic, Entry, Kind, Severity};
-use crate::uplink::{Uplink, UplinkConfig, UplinkError};
+use crate::jobs::Source;
+use crate::uplink::{Reporter, Uplink, UplinkConfig, UplinkError, UplinkFactory};
 use crate::{App, SignalScope};
 use crossbeam_channel::{Receiver, Sender};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -525,4 +528,111 @@ pub fn shadow_log_text() -> String {
     line(t1, 100, &user, "/opt/report.sh")
         + &line(t2, 101, &user, "/opt/report.sh")
         + &line(t2, 102, "alice", "/usr/bin/unknown")
+}
+
+// ---- agent ----
+
+/// A `tick run` daemon on a fake clock, reporting through an uplink factory (the fake control
+/// plane by default).
+pub struct Agent {
+    pub factory: UplinkFactory,
+    pub cfg: UplinkConfig,
+    /// The reporter of the latest start.
+    pub reporter: Option<Arc<Reporter>>,
+    pub app: TestApp,
+    pub clock: Arc<FakeClock>,
+    pub srcs: Vec<Source>,
+    pub journal: std::path::PathBuf,
+    pub locks: std::path::PathBuf,
+    pub spool: std::path::PathBuf,
+    pub logs: Arc<Mutex<Vec<String>>>,
+    pub running: Option<(Context, std::thread::JoinHandle<Result<(), String>>)>,
+}
+
+impl Agent {
+    pub fn new(dir: &Path, text: &str, clock: Arc<FakeClock>) -> Agent {
+        let path = dir.join("crontab");
+        std::fs::write(&path, text).unwrap();
+        let app = TestApp::new();
+        let spool = dir.join("spool");
+        Agent {
+            factory: app.cp.factory(),
+            cfg: UplinkConfig {
+                url: "http://tickd.test".into(),
+                host: "web1".into(),
+                token: "tkh_test".into(),
+                spool_dir: spool.clone(),
+                attempts: 1,
+                base_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+            },
+            reporter: None,
+            app,
+            clock,
+            srcs: vec![Source::new(&path.to_string_lossy(), Kind::User)],
+            journal: dir.join("journal.db"),
+            locks: dir.join("locks"),
+            spool,
+            logs: Arc::default(),
+            running: None,
+        }
+    }
+
+    pub fn start(&mut self, procs: Option<crate::crond::ProcessLister>) {
+        let logs = self.logs.clone();
+        let logf: tick_scheduler::LogFn =
+            Arc::new(move |m: &str| logs.lock().unwrap().push(m.to_string()));
+        let mut d = Daemon::new(
+            self.srcs.clone(),
+            self.journal.clone(),
+            self.locks.clone(),
+            logf.clone(),
+        );
+        d.reload_every = Duration::from_secs(3600);
+        d.host = "web1".into();
+        d.clock = Some(self.clock.clone());
+        d.shutdown_grace = Duration::from_secs(5);
+        d.uplink_timeout = Duration::from_secs(2);
+        d.procs = procs;
+        let rep = Reporter::new(&self.factory, &self.cfg, Duration::from_millis(10), logf).unwrap();
+        d.up = Some(rep.clone());
+        self.reporter = Some(rep);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        d.started = Some(tx);
+        let ctx = Context::new();
+        self.clock.drain_sleeps();
+        let (app, c) = (self.app.app.clone(), ctx.clone());
+        let h = std::thread::spawn(move || d.run(&app, &c));
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("daemon did not start");
+        self.clock.wait_sleeping();
+        self.running = Some((ctx, h));
+    }
+
+    pub fn stop(&mut self) {
+        if let Some((ctx, h)) = self.running.take() {
+            ctx.cancel();
+            h.join().unwrap().unwrap();
+        }
+    }
+
+    /// Moves the clock to `at` and waits for the scheduler to dispatch and sleep again.
+    pub fn fire(&self, at: Timestamp) {
+        self.clock.drain_sleeps();
+        self.clock.set(at);
+        self.clock.wait_sleeping();
+    }
+
+    pub fn log(&self) -> String {
+        self.logs.lock().unwrap().join("\n")
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some((ctx, h)) = self.running.take() {
+            ctx.cancel();
+            let _ = h.join();
+        }
+    }
 }

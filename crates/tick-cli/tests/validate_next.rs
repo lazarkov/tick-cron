@@ -68,7 +68,14 @@ fn validate() {
         fixture("no-newline.crontab"),
     );
     let cases = [
-        c("clean system file", &[&system, "--system"], "", 0, &[], true),
+        c(
+            "clean system file",
+            &[&system, "--system"],
+            "",
+            0,
+            &[],
+            true,
+        ),
         c(
             "warnings only",
             &[&user],
@@ -114,7 +121,14 @@ fn validate() {
             true,
         ),
         c("missing file", &["/nonexistent/crontab"], "", 1, &[], true),
-        c("conflicting flags", &["--system", "--user"], "", 2, &[], true),
+        c(
+            "conflicting flags",
+            &["--system", "--user"],
+            "",
+            2,
+            &[],
+            true,
+        ),
         c("bad flag", &["--nope"], "", 2, &[], true),
     ];
     for tc in cases {
@@ -132,7 +146,10 @@ fn validate() {
         let mut rest = o.stdout.as_str();
         for want in tc.stdout {
             let i = rest.find(want).unwrap_or_else(|| {
-                panic!("{}: stdout lacks {want:?} (in order):\n{}", tc.name, o.stdout)
+                panic!(
+                    "{}: stdout lacks {want:?} (in order):\n{}",
+                    tc.name, o.stdout
+                )
             });
             rest = &rest[i + want.len()..];
         }
@@ -205,7 +222,13 @@ fn next_command() {
         ("reboot", vec!["@reboot"], 0, "@reboot: runs once", true),
         ("invalid", vec!["61 * * * *"], 1, "", false),
         ("no args", vec![], 2, "", false),
-        ("bad tz", vec!["--tz", "Nope/Zone", "* * * * *"], 2, "", false),
+        (
+            "bad tz",
+            vec!["--tz", "Nope/Zone", "* * * * *"],
+            2,
+            "",
+            false,
+        ),
         (
             "file",
             vec!["--tz", "UTC", "-n", "1", &user],

@@ -32,6 +32,11 @@ crossbeam-channel.workspace = true
 signal-hook = "0.3"
 
 [dev-dependencies]
+# The end-to-end tests run tickd's router in process.
+tick-controlplane.workspace = true
+tokio = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+tower = { version = "0.5", features = ["util"] }
 tempfile.workspace = true
 proptest.workspace = true
 regex.workspace = true

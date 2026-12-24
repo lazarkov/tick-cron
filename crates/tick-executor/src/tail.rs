@@ -46,15 +46,20 @@ impl Tail {
             t.start = 0;
             return;
         }
-        for &b in p {
-            if t.buf.len() < self.max {
-                t.buf.push(b);
-                continue;
-            }
+        let mut p = p;
+        if t.buf.len() < self.max {
+            let n = (self.max - t.buf.len()).min(p.len());
+            t.buf.extend_from_slice(&p[..n]);
+            p = &p[n..];
+        }
+        // Full: overwrite the oldest bytes, in at most two copies.
+        while !p.is_empty() {
             let s = t.start;
-            t.buf[s] = b;
-            t.start = (s + 1) % self.max;
-            t.dropped += 1;
+            let n = (self.max - s).min(p.len());
+            t.buf[s..s + n].copy_from_slice(&p[..n]);
+            t.start = (s + n) % self.max;
+            t.dropped += n as u64;
+            p = &p[n..];
         }
     }
 

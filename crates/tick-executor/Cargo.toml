@@ -13,7 +13,7 @@ jiff.workspace = true
 sha1.workspace = true
 crossbeam-channel.workspace = true
 getrandom = "0.3"
-nix = { version = "0.30", features = ["fs", "hostname", "process", "signal", "user"] }
+nix = { version = "0.30", features = ["fs", "hostname", "poll", "process", "signal", "user"] }
 
 [dev-dependencies]
 tempfile.workspace = true

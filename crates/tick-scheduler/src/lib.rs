@@ -48,6 +48,13 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
     /// A channel that receives once `d` has passed.
     fn after(&self, d: Duration) -> Receiver<Instant>;
+    /// How long before a fire time to wake up first and then sleep the short remainder again.
+    /// OS timers fire late on long sleeps (timer coalescing, VM clock drift), so a single
+    /// sleep to the fire time starts jobs milliseconds late; the short second sleep is precise.
+    /// Zero (the default) means one sleep.
+    fn landing(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// The wall clock.
@@ -60,6 +67,10 @@ impl Clock for RealClock {
 
     fn after(&self, d: Duration) -> Receiver<Instant> {
         crossbeam_channel::after(d)
+    }
+
+    fn landing(&self) -> Duration {
+        Duration::from_millis(20)
     }
 }
 
@@ -111,6 +122,9 @@ pub struct Scheduler {
     reload_tx: Sender<Vec<Job>>,
     reload_rx: Receiver<Vec<Job>>,
 }
+
+/// A job run handed to a thread.
+type Task = Box<dyn FnOnce() + Send>;
 
 /// Counts running job threads (Go's `sync.WaitGroup`).
 #[derive(Clone, Default)]
@@ -212,6 +226,10 @@ impl Scheduler {
 
         let job_ctx = Context::new();
         let wg = WaitGroup::default();
+        // Threads started just before a fire time and parked here, so the fire itself does not
+        // wait for thread creation (see `Clock::landing`). Dropped after each dispatch round,
+        // which ends any thread that got no job.
+        let standby: std::cell::RefCell<Option<Sender<Task>>> = std::cell::RefCell::new(None);
         let dispatch = |j: &Job, scheduled: Timestamp, note: &'static str| {
             wg.add();
             let (wg, exec, record, spec, job_ctx) = (
@@ -221,7 +239,7 @@ impl Scheduler {
                 j.spec.clone(),
                 job_ctx.clone(),
             );
-            std::thread::spawn(move || {
+            let task: Task = Box::new(move || {
                 let mut r = exec.run(&job_ctx, &spec, scheduled);
                 if !note.is_empty() {
                     r.reason = if r.reason.is_empty() {
@@ -235,6 +253,14 @@ impl Scheduler {
                 }
                 wg.done();
             });
+            let task = match standby.borrow().as_ref() {
+                Some(tx) => match tx.try_send(task) {
+                    Ok(()) => return,
+                    Err(e) => e.into_inner(),
+                },
+                None => task,
+            };
+            std::thread::spawn(task);
         };
 
         if self.run_reboot.as_ref().is_none_or(|f| f()) {
@@ -277,10 +303,32 @@ impl Scheduler {
                 }
             }
 
+            standby.borrow_mut().take();
+
             let mut sleep = max_sleep;
             if let Some(w) = wake {
-                let d = go::nanos_between(now, w).max(0) as u64;
-                sleep = sleep.min(Duration::from_nanos(d));
+                let mut d = Duration::from_nanos(go::nanos_between(now, w).max(0) as u64);
+                let land = clk.landing();
+                if d > land {
+                    d -= land;
+                }
+                sleep = sleep.min(d);
+                // The last short sleep before a fire: park one thread per job due then.
+                if !land.is_zero() && d < land && standby.borrow().is_none() {
+                    let n = self.lock_planner().as_ref().map_or(0, |p| p.due_at(w));
+                    if n > 0 {
+                        let (tx, rx) = crossbeam_channel::bounded::<Task>(0);
+                        for _ in 0..n {
+                            let rx = rx.clone();
+                            std::thread::spawn(move || {
+                                if let Ok(task) = rx.recv() {
+                                    task();
+                                }
+                            });
+                        }
+                        *standby.borrow_mut() = Some(tx);
+                    }
+                }
             }
             let timer = clk.after(sleep);
             select! {

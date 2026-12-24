@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use jiff::Timestamp;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, params_from_iter};
 use std::collections::HashMap;
 use std::fmt;
@@ -359,6 +360,11 @@ fn setup(conn: &mut Connection) -> Result<(), String> {
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     conn.execute_batch("PRAGMA synchronous=NORMAL")
+        .map_err(|e| e.to_string())?;
+    // `tick exec` opens the journal once per job run: without this, closing the last
+    // connection checkpoints the WAL into the database (with fsyncs) every time. The WAL is
+    // still checkpointed automatically once it reaches 1000 pages, and readers see it either way.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(|e| e.to_string())?;
     migrate(conn)
 }

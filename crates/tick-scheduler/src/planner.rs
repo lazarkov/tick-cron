@@ -244,6 +244,11 @@ impl Planner {
         self.jobs.iter().filter_map(|j| j.next).min()
     }
 
+    /// How many jobs fire next at exactly `t`.
+    pub fn due_at(&self, t: Timestamp) -> usize {
+        self.jobs.iter().filter(|j| j.next == Some(t)).count()
+    }
+
     /// The next fire time the planner will consider for job `id` (`None` if none or unknown).
     pub fn next_fire(&self, id: &str) -> Option<Timestamp> {
         self.jobs

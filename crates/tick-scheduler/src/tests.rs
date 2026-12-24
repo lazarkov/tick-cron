@@ -776,3 +776,72 @@ fn missed_truncated_wording() {
     );
     assert_eq!(r.scheduled, Some(add(base(), 60)));
 }
+
+/// A fake clock with a landing margin, to drive the two-stage sleep and the parked threads.
+struct LandingClock(Arc<FakeClock>);
+
+impl Clock for LandingClock {
+    fn now(&self) -> Timestamp {
+        self.0.now()
+    }
+    fn after(&self, d: Duration) -> Receiver<Instant> {
+        self.0.after(d)
+    }
+    fn landing(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+}
+
+#[test]
+fn landing_wakes_early_and_fires_every_due_job_once() {
+    let clk = FakeClock::new(base()); // 10:00:30
+    let fx = Arc::new(FakeExec::default());
+    let records = Arc::new(Mutex::new(Vec::<Run>::new()));
+    let rec = records.clone();
+    let mut s = Scheduler::new(
+        vec![
+            job("a", every(minute()), false),
+            job("b", every(minute()), false),
+            job("c", every(minute()), false),
+        ],
+        fx.clone(),
+    );
+    s.clock = Some(Arc::new(LandingClock(clk.clone())));
+    s.record = Some(Arc::new(move |r| rec.lock().unwrap().push(r)));
+    let s = Arc::new(s);
+    let ctx = Context::new();
+    let handle = {
+        let (s, ctx) = (s.clone(), ctx.clone());
+        thread::spawn(move || s.run(&ctx))
+    };
+    clk.wait_blocked();
+    // The first sleep ends 20ms before 10:01:00: nothing fires yet, threads are parked.
+    clk.set(go::add_nanos(add(base(), 30), -20_000_000));
+    clk.wait_blocked();
+    assert!(fx.snapshot().is_empty(), "fired early: {:?}", fx.snapshot());
+    assert_eq!(
+        s.lock_planner().as_ref().unwrap().due_at(add(base(), 30)),
+        3
+    );
+    clk.set(add(base(), 30)); // 10:01:00
+    clk.wait_blocked();
+    // A fire with more jobs than parked threads (none parked: jumped straight past it).
+    clk.set(add(base(), 90)); // 10:02:00
+    clk.wait_blocked();
+    ctx.cancel();
+    assert_eq!(handle.join().unwrap(), ContextError::Canceled);
+    let mut calls = fx.snapshot();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            "a@10:01:00",
+            "a@10:02:00",
+            "b@10:01:00",
+            "b@10:02:00",
+            "c@10:01:00",
+            "c@10:02:00"
+        ]
+    );
+    assert_eq!(records.lock().unwrap().len(), 6);
+}

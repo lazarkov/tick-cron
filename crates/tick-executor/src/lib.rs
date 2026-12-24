@@ -11,32 +11,34 @@
 //! in a `pre_exec` closure).
 #![deny(unsafe_code)]
 
+mod alloc;
 pub mod context;
 mod env;
 mod lock;
 #[cfg(not(target_vendor = "apple"))]
 mod privdrop;
 pub mod proc;
+mod supervise;
 mod tail;
 
+pub use alloc::limit_malloc_arenas;
 pub use context::{Context, ContextError};
 pub use env::{
     Account, CRON_PATH, CRON_SHELL, cron_env, current_account, env_list, env_map, lookup_account,
     process_env,
 };
 pub use lock::{LockError, LockGuard, acquire_lock, hex, lock_path};
+use supervise::{Limits, Pipes, supervise};
 pub use tail::Tail;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, select};
 use jiff::Timestamp;
 use proc::WaitError;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 use tick_api::{Run, RunStatus};
 use tick_assert::go;
@@ -277,10 +279,10 @@ pub fn last_line(s: &str) -> String {
     s.to_string()
 }
 
-/// What the waiter thread learned about the process.
+/// How waiting for the process ended.
 struct Waited {
-    status: Option<ExitStatus>,
-    err: Option<WaitError>,
+    pub(crate) status: Option<ExitStatus>,
+    pub(crate) err: Option<WaitError>,
 }
 
 impl Executor for Local {
@@ -399,8 +401,8 @@ impl Local {
         r.started = self.now();
         r.id = new_run_id(r.started);
 
-        let stdout = Arc::new(Tail::new(s.max_output));
-        let stderr = Arc::new(Tail::new(s.max_output));
+        let stdout = Tail::new(s.max_output);
+        let stderr = Tail::new(s.max_output);
         let mut cmd = Command::new(&s.shell);
         cmd.arg("-c")
             .arg(&s.command)
@@ -430,68 +432,30 @@ impl Local {
             st.status = RunStatus::Started;
             h(&st);
         }
-        let pid = Some(child.id());
-        if let Some(mut w) = child.stdin.take() {
-            let data = s.stdin.clone().into_bytes();
-            thread::spawn(move || {
-                let _ = w.write_all(&data); // a job that does not read stdin is fine
-            });
-        }
-        let (rtx, rrx) = crossbeam_channel::unbounded();
-        spawn_reader(
-            child.stdout.take(),
-            stdout.clone(),
-            s.stdout.clone(),
-            rtx.clone(),
-        );
-        spawn_reader(child.stderr.take(), stderr.clone(), s.stderr.clone(), rtx);
         let wait_delay = if self.wait_delay.is_zero() {
             DEFAULT_WAIT_DELAY
         } else {
             self.wait_delay
         };
-        let (dtx, drx) = crossbeam_channel::bounded(1);
-        thread::spawn(move || {
-            let res = child.wait();
-            let mut err = res
-                .as_ref()
-                .err()
-                .map(|e| WaitError::Other(format!("wait: {}", proc::io_error(e))));
-            let deadline = Instant::now() + wait_delay;
-            for _ in 0..2 {
-                match rrx.recv_deadline(deadline) {
-                    Ok(Some(e)) => {
-                        err.get_or_insert(WaitError::Other(e));
-                    }
-                    Ok(None) => {}
-                    Err(RecvTimeoutError::Timeout) => {
-                        err.get_or_insert(WaitError::WaitDelay);
-                        break;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            let _ = dtx.send(Waited {
-                status: res.ok(),
-                err,
-            });
-        });
-
-        let timeout = if s.timeout.is_zero() {
-            crossbeam_channel::never()
+        let kill_grace = if self.kill_grace.is_zero() {
+            DEFAULT_KILL_GRACE
         } else {
-            crossbeam_channel::after(s.timeout)
+            self.kill_grace
         };
-        let ctx_done = ctx.done();
-        let (waited, timed_out, canceled) = select! {
-            recv(drx) -> w => (w.ok(), false, false),
-            recv(timeout) -> _ => (self.kill_group(pid, &drx), true, false),
-            recv(ctx_done) -> _ => (self.kill_group(pid, &drx), false, true),
-        };
-        let waited = waited.unwrap_or(Waited {
-            status: None,
-            err: Some(WaitError::Other("waiter vanished".into())),
-        });
+        let (waited, timed_out, canceled) = supervise(
+            &mut child,
+            Pipes {
+                stdin: s.stdin.as_bytes(),
+                out: (&stdout, s.stdout.as_ref()),
+                err: (&stderr, s.stderr.as_ref()),
+            },
+            ctx,
+            Limits {
+                timeout: (!s.timeout.is_zero()).then(|| Instant::now() + s.timeout),
+                wait_delay,
+                kill_grace,
+            },
+        );
         r.finished = Some(self.now());
         r.stdout_tail = stdout.to_string();
         r.stderr_tail = stderr.to_string();
@@ -525,65 +489,6 @@ impl Local {
         }
         r
     }
-
-    /// Sends SIGTERM to the process group, then SIGKILL after the grace period, and returns
-    /// the wait result.
-    fn kill_group(&self, pid: Option<u32>, done: &Receiver<Waited>) -> Option<Waited> {
-        let grace = if self.kill_grace.is_zero() {
-            DEFAULT_KILL_GRACE
-        } else {
-            self.kill_grace
-        };
-        proc::signal_group(pid, false);
-        select! {
-            recv(done) -> w => {
-                proc::signal_group(pid, true); // reap stragglers that ignored SIGTERM but left the shell
-                w.ok()
-            }
-            default(grace) => {
-                proc::signal_group(pid, true);
-                done.recv().ok()
-            }
-        }
-    }
-}
-
-/// Copies a child's pipe into its tail (and the live sink) on a thread, then reports on `done`
-/// (`Some(error)` if copying failed).
-fn spawn_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    tail: Arc<Tail>,
-    tee: Option<Output>,
-    done: Sender<Option<String>>,
-) {
-    let Some(mut pipe) = pipe else {
-        let _ = done.send(None);
-        return;
-    };
-    thread::spawn(move || {
-        let mut buf = [0u8; 32 * 1024];
-        let mut err = None;
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    tail.write(&buf[..n]);
-                    if let Some(t) = &tee
-                        && let Err(e) = t.write_all(&buf[..n])
-                    {
-                        err = Some(format!("write output: {}", proc::io_error(&e)));
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    err = Some(format!("read output: {}", proc::io_error(&e)));
-                    break;
-                }
-            }
-        }
-        let _ = done.send(err);
-    });
 }
 
 #[cfg(test)]

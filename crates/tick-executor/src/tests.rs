@@ -3,6 +3,7 @@ use super::*;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::thread;
 
 struct TestSpec {
     spec: Spec,
@@ -865,4 +866,57 @@ fn lock_reports_held_to_a_second_locker() {
     assert!(matches!(acquire_lock(&p), Err(LockError::Held)));
     drop(g);
     assert!(acquire_lock(&p).is_ok());
+}
+
+#[test]
+fn large_stdin_and_output_through_one_thread() {
+    // 1 MiB of stdin (far over a pipe buffer) is fed while 1 MiB comes back on stdout and
+    // 256 KiB on stderr: the single supervising loop must not deadlock on any of the pipes.
+    let mut t = test_spec("bigio", "cat; head -c 262144 /dev/zero | tr '\\0' e >&2");
+    t.spec.stdin = "x".repeat(1 << 20);
+    t.spec.max_output = 1000;
+    let live = SharedBuf::new();
+    t.spec.stdout = Some(Output::new(live.clone()));
+    let start = Instant::now();
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::Succeeded, "{:?}", r.reason);
+    assert_eq!(live.contents().len(), 1 << 20, "live tee got every byte");
+    assert!(r.stdout_tail.ends_with(&"x".repeat(1000)), "stdout tail");
+    assert!(r.stderr_tail.ends_with(&"e".repeat(1000)), "stderr tail");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn job_that_ignores_stdin_and_closes_its_output() {
+    // Closes stdout/stderr early and keeps running: the exit is still seen promptly, and
+    // unread stdin does not hold the attempt open.
+    let mut t = test_spec("closed", "exec >/dev/null 2>&1; sleep 0.3; exit 3");
+    t.spec.stdin = "y".repeat(1 << 20);
+    let start = Instant::now();
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.exit_code, 3, "{:?}", r.reason);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn tail_keeps_exactly_the_last_bytes(
+        max in 1usize..64,
+        chunks in proptest::collection::vec(proptest::collection::vec(proptest::num::u8::ANY, 0..100), 0..20),
+    ) {
+        let t = Tail::new(max);
+        let mut all = Vec::new();
+        for c in &chunks {
+            t.write(c);
+            all.extend_from_slice(c);
+        }
+        let keep = all.len().min(max);
+        proptest::prop_assert_eq!(t.bytes(), all[all.len() - keep..].to_vec());
+        proptest::prop_assert_eq!(t.total(), all.len() as u64);
+        proptest::prop_assert_eq!(t.dropped(), (all.len() - keep) as u64);
+    }
 }

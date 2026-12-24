@@ -37,3 +37,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rand = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+# Small and fast release binaries: whole-program optimization and no symbols. (Not panic = "abort":
+# tickd relies on unwinding so that one panicking request does not take the server down.)
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -6,6 +6,7 @@
 //! ([`JobLister`]).
 #![forbid(unsafe_code)]
 
+mod writer;
 use jiff::Timestamp;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, params_from_iter};
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tick_api::{AssertionResult, Run, RunStatus};
+pub use writer::{ErrFn, Writer};
 
 /// Filters runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +63,10 @@ fn msg(s: impl Into<String>) -> Error {
 pub trait Store: Send + Sync {
     /// Inserts `r`, or replaces the run with the same ID (e.g. "started" then "finished").
     fn put(&self, r: &Run) -> Result<(), Error>;
+    /// Puts several runs at once (in one transaction where the store has them).
+    fn put_many(&self, runs: &[Run]) -> Result<(), Error> {
+        runs.iter().try_for_each(|r| self.put(r))
+    }
     /// Matching runs, newest first (by start time, ties by ID descending).
     fn runs(&self, q: &Query) -> Result<Vec<Run>, Error>;
     /// Releases the store; later calls fail (SQLite) or keep working (memory).
@@ -275,6 +281,9 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 const RUN_COLUMNS: &str = "id, job_id, host, scheduled, started, finished, status, exit_code, attempt, reason, stdout_tail, stderr_tail, assertions";
 
+/// The upsert of one run; its column list is [`RUN_COLUMNS`] (a test checks they agree).
+const INSERT_RUN: &str = "INSERT OR REPLACE INTO runs (id, job_id, host, scheduled, started, finished, status, exit_code, attempt, reason, stdout_tail, stderr_tail, assertions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
 /// The on-disk store. Safe for concurrent use within a process (one connection behind a
 /// mutex); several processes may share a file thanks to WAL mode and a busy timeout.
 #[derive(Debug)]
@@ -359,7 +368,8 @@ fn setup(conn: &mut Connection) -> Result<(), String> {
     let _: String = conn
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch("PRAGMA synchronous=NORMAL")
+    // A journal is small and written in batches: 256 KiB of page cache is plenty (default 2 MiB).
+    conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-256")
         .map_err(|e| e.to_string())?;
     // `tick exec` opens the journal once per job run: without this, closing the last
     // connection checkpoints the WAL into the database (with fsyncs) every time. The WAL is
@@ -458,35 +468,49 @@ fn query_runs(c: &Connection, q: &Query) -> Result<Vec<Run>, Error> {
 
 impl Store for Sqlite {
     fn put(&self, r: &Run) -> Result<(), Error> {
-        if r.id.is_empty() {
+        self.put_many(std::slice::from_ref(r))
+    }
+
+    /// One transaction and one prepared statement for the whole batch.
+    fn put_many(&self, runs: &[Run]) -> Result<(), Error> {
+        if runs.iter().any(|r| r.id.is_empty()) {
             return Err(Error::NoId);
         }
-        let asserts = if r.assertions.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(&r.assertions).map_err(|e| msg(format!("journal: put: {e}")))?
-        };
+        let mut rows = Vec::with_capacity(runs.len());
+        for r in runs {
+            let asserts = if r.assertions.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&r.assertions)
+                    .map_err(|e| msg(format!("journal: put: {e}")))?
+            };
+            rows.push((r, asserts));
+        }
+        let err = |e: rusqlite::Error| msg(format!("journal: put: {e}"));
         self.with(|c| {
-            c.execute(
-                &format!("INSERT OR REPLACE INTO runs ({RUN_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-                rusqlite::params![
-                    r.id,
-                    r.job_id,
-                    r.host,
-                    to_nano(r.scheduled),
-                    to_nano(Some(r.started)),
-                    to_nano(r.finished),
-                    status_str(r.status),
-                    r.exit_code,
-                    r.attempt,
-                    r.reason,
-                    r.stdout_tail,
-                    r.stderr_tail,
-                    asserts
-                ],
-            )
-            .map(|_| ())
-            .map_err(|e| msg(format!("journal: put: {e}")))
+            let tx = c.unchecked_transaction().map_err(err)?;
+            {
+                let mut st = tx.prepare_cached(INSERT_RUN).map_err(err)?;
+                for (r, asserts) in &rows {
+                    st.execute(rusqlite::params![
+                        r.id,
+                        r.job_id,
+                        r.host,
+                        to_nano(r.scheduled),
+                        to_nano(Some(r.started)),
+                        to_nano(r.finished),
+                        status_str(r.status),
+                        r.exit_code,
+                        r.attempt,
+                        r.reason,
+                        r.stdout_tail,
+                        r.stderr_tail,
+                        asserts
+                    ])
+                    .map_err(err)?;
+                }
+            }
+            tx.commit().map_err(err)
         })
     }
 

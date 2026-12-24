@@ -920,3 +920,34 @@ proptest::proptest! {
         proptest::prop_assert_eq!(t.dropped(), (all.len() - keep) as u64);
     }
 }
+
+#[test]
+fn clean_file_mappings_picks_only_untouched_read_only_files() {
+    let smaps = "\
+aaaa0000-aaaa4000 r-xp 00000000 00:2a 12 /usr/bin/tick
+Rss: 16 kB
+Anonymous: 0 kB
+aaaa4000-aaaa6000 r--p 00004000 00:2a 12 /usr/bin/tick
+Anonymous: 8 kB
+aaaa6000-aaaa7000 rw-p 00006000 00:2a 12 /usr/bin/tick
+Anonymous: 0 kB
+bbbb0000-bbbb1000 r--p 00000000 00:00 0 [vvar]
+Anonymous: 0 kB
+cccc0000-cccc2000 r--p 00000000 00:00 0
+Anonymous: 0 kB
+dddd0000-dddd3000 r--p 00000000 00:2a 99 /usr/lib/libc.so.6
+Anonymous: 0 kB
+";
+    assert_eq!(
+        clean_file_mappings(smaps),
+        vec![(0xaaaa0000, 0x4000), (0xdddd0000, 0x3000)]
+    );
+    assert!(clean_file_mappings("").is_empty());
+    release_free_memory(); // must be harmless here too
+    assert_eq!(
+        Local::default()
+            .run(&bg(), &test_spec("after", "echo ok").spec, now())
+            .exit_code,
+        0
+    );
+}

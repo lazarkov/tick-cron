@@ -1,5 +1,6 @@
 //! The pure scheduling state machine.
 use jiff::Timestamp;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tick_assert::go;
@@ -23,6 +24,8 @@ const MAX_COUNT: usize = 100_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Due {
     pub job_id: String,
+    /// Position of the job in the list the planner was made from.
+    pub index: usize,
     pub scheduled: Timestamp,
     /// A catch-up run standing in for missed fire times.
     pub catch_up: bool,
@@ -161,7 +164,7 @@ impl Planner {
         let mut missed = Vec::new();
         let threshold = self.jump_threshold();
         let burst = self.max_burst();
-        for j in &mut self.jobs {
+        for (index, j) in self.jobs.iter_mut().enumerate() {
             let Some(s) = j.job.schedule.clone() else {
                 continue;
             };
@@ -216,6 +219,7 @@ impl Planner {
             }
             for t in &on_time {
                 due.push(Due {
+                    index,
                     job_id: j.job.id.clone(),
                     scheduled: *t,
                     catch_up: false,
@@ -229,6 +233,7 @@ impl Planner {
                 } else if j.job.catch_up {
                     m.caught_up = true;
                     due.push(Due {
+                        index,
                         job_id: j.job.id.clone(),
                         scheduled: m.last,
                         catch_up: true,
@@ -259,6 +264,14 @@ impl Planner {
             .iter()
             .find(|j| j.job.id == id)
             .and_then(|j| j.next)
+    }
+
+    /// Every job's latest fire time dispatched or accounted for, by ID.
+    pub fn last_fired_all(&self) -> HashMap<&str, Timestamp> {
+        self.jobs
+            .iter()
+            .filter_map(|j| j.last_fired.map(|t| (j.job.id.as_str(), t)))
+            .collect()
     }
 
     /// The latest fire time job `id` dispatched or accounted for (`None` if none).

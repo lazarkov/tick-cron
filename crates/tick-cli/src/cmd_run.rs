@@ -15,6 +15,10 @@ use tick_executor::{Context, Local};
 use tick_journal::{DEFAULT_RETENTION, Pruner, Retention, Store};
 use tick_scheduler::{Clock, Job, LogFn, RecordFn, Scheduler, linux_boot_id, reboot_once};
 
+/// How long a "started" record waits before it is journaled; a run that finishes sooner is
+/// journaled once, finished.
+const JOURNAL_HOLD_STARTED: Duration = Duration::from_secs(1);
+
 const USAGE: &str = "usage: tick run [--crontab FILE]... [--system FILE]... [--journal PATH] [--server URL --token-file FILE]\n\n\
 Runs the crontabs like crond does, adding retries, timeouts, locks, logs and assertions.\n\
 Stop crond first (replace mode), or every job runs twice.";
@@ -217,16 +221,21 @@ impl Daemon {
             self.journal_path.display()
         ));
 
+        // Runs reach the journal through a background writer, in batches: job threads never
+        // wait for the disk, and a job that ends within a second is one write, not two.
+        let writer = Arc::new(tick_journal::Writer::new(
+            store.clone(),
+            JOURNAL_HOLD_STARTED,
+            {
+                let logf = logf.clone();
+                Arc::new(move |e: &tick_journal::Error| logf(&format!("journal: {e}")))
+            },
+        ));
         let record: RecordFn = {
-            let (store, up, logf) = (store.clone(), self.up.clone(), logf.clone());
+            let (writer, up, logf) = (writer.clone(), self.up.clone(), logf.clone());
             Arc::new(move |r: Run| {
-                if let Err(e) = store.put(&r) {
-                    logf(&format!("journal: {e}"));
-                }
-                if let Some(up) = &up {
-                    up.record(&r);
-                }
-                if r.status != RunStatus::Started && r.status != RunStatus::Succeeded {
+                let failed = r.status != RunStatus::Started && r.status != RunStatus::Succeeded;
+                if failed {
                     logf(&format!(
                         "{}: {}: {}",
                         r.job_id,
@@ -234,6 +243,10 @@ impl Daemon {
                         r.reason
                     ));
                 }
+                if let Some(up) = &up {
+                    up.record(&r);
+                }
+                writer.put(r);
             })
         };
         let hook = {
@@ -263,6 +276,8 @@ impl Daemon {
         s.host = self.host.clone();
         s.logf = Some(logf.clone());
         s.shutdown_grace = self.shutdown_grace;
+        // Between fire times the agent hands its memory back (freed heap, resident code).
+        s.on_idle = Some(Arc::new(tick_executor::release_free_memory));
         let s = Arc::new(s);
 
         let reload_every = if self.reload_every.is_zero() {
@@ -325,6 +340,7 @@ impl Daemon {
             };
             up.stop(t);
         }
+        writer.close();
         let _ = store.close();
         logf("stopped");
         Ok(())

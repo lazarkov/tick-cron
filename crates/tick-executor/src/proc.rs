@@ -46,9 +46,15 @@ pub fn credential_for(name: &str) -> Result<Option<Credential>, String> {
     if name.is_empty() {
         return Ok(None);
     }
-    if let Ok(Some(cur)) = nix::unistd::User::from_uid(nix::unistd::getuid())
-        && cur.name == name
-    {
+    // The agent's own account never changes: look it up once, not on every run.
+    static CURRENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let cur = CURRENT.get_or_init(|| {
+        nix::unistd::User::from_uid(nix::unistd::getuid())
+            .ok()
+            .flatten()
+            .map(|u| u.name)
+    });
+    if cur.as_deref() == Some(name) {
         return Ok(None);
     }
     let q = tick_assert::go::quote(name);

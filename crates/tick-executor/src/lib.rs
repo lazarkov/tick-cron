@@ -21,7 +21,7 @@ pub mod proc;
 mod supervise;
 mod tail;
 
-pub use alloc::{limit_malloc_arenas, release_free_memory};
+pub use alloc::{clean_file_mappings, limit_malloc_arenas, release_free_memory};
 pub use context::{Context, ContextError};
 pub use env::{
     Account, CRON_PATH, CRON_SHELL, cron_env, current_account, env_list, env_map, lookup_account,

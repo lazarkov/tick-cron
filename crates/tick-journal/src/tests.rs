@@ -435,3 +435,85 @@ proptest::proptest! {
         proptest::prop_assert_eq!(sq.jobs().unwrap(), mem.jobs().unwrap());
     }
 }
+
+fn all_ids(s: &dyn Store) -> String {
+    let mut v: Vec<String> = s
+        .runs(&Query::default())
+        .unwrap()
+        .into_iter()
+        .map(|r| format!("{}:{}", r.id, status_str(r.status)))
+        .collect();
+    v.sort();
+    v.join(",")
+}
+
+#[test]
+fn writer_batches_and_skips_started_of_short_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(Sqlite::open(&dir.path().join("j.db")).unwrap());
+    let errs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let e2 = errs.clone();
+    let w = Writer::new(
+        store.clone(),
+        Duration::from_millis(300),
+        Arc::new(move |e: &Error| e2.lock().unwrap().push(e.to_string())),
+    );
+    // A short run: "started" then "succeeded" within the hold: only the final is stored.
+    w.put(run("a", "j", RunStatus::Started, t0()));
+    w.put(run("a", "j", RunStatus::Succeeded, t0()));
+    // A long run: its "started" record is stored once the hold passes.
+    w.put(run("b", "j", RunStatus::Started, t0()));
+    for i in 0..1500 {
+        w.put(run(&format!("n{i:04}"), "k", RunStatus::Failed, t0()));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    w.flush();
+    let ids = all_ids(&*store);
+    assert!(
+        ids.contains("a:succeeded") && !ids.contains("a:started"),
+        "{}",
+        &ids[..80]
+    );
+    assert!(ids.contains("b:started"), "flush stores held runs");
+    assert_eq!(store.runs(&Query::default()).unwrap().len(), 1502);
+    // The final record replaces the held-then-stored "started" one.
+    w.put(run("c", "j", RunStatus::Started, t0()));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        all_ids(&*store).contains("c:started"),
+        "held run stored after the hold"
+    );
+    w.put(run("c", "j", RunStatus::TimedOut, t0()));
+    w.close();
+    w.put(run("late", "j", RunStatus::Failed, t0())); // after close: dropped
+    w.flush(); // after close: returns at once
+    let ids = all_ids(&*store);
+    assert!(
+        ids.contains("c:timed_out") && !ids.contains("late"),
+        "{ids:.80}"
+    );
+    assert!(errs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn writer_reports_store_errors_and_writes_on_drop() {
+    let mem: Arc<dyn Store> = Arc::new(Memory::default());
+    let errs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let e2 = errs.clone();
+    {
+        let w = Writer::new(
+            mem.clone(),
+            Duration::ZERO,
+            Arc::new(move |e: &Error| e2.lock().unwrap().push(e.to_string())),
+        );
+        w.put(run("", "j", RunStatus::Failed, t0())); // no ID: an error, reported
+        w.put(run("s", "j", RunStatus::Started, t0())); // no hold: stored at once
+    }
+    assert!(all_ids(&*mem).contains("s:started"));
+    assert_eq!(errs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn insert_statement_matches_the_columns() {
+    assert!(INSERT_RUN.contains(&format!("({RUN_COLUMNS})")));
+}

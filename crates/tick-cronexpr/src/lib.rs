@@ -190,8 +190,6 @@ fn keyword(s: &str) -> Option<&'static str> {
 pub struct Expression {
     src: String,
     has_seconds: bool,
-    /// Field text: second, minute, hour, dom, month, dow.
-    raw: [String; 6],
     pub(crate) sec: u64,
     pub(crate) min: u64,
     pub(crate) hour: u64,
@@ -295,7 +293,6 @@ pub(crate) fn parse_with(
     Ok(Expression {
         src: kw.map_or_else(|| f.join(" "), str::to_string),
         has_seconds,
-        raw: raw.map(str::to_string),
         sec,
         min,
         hour,
@@ -579,8 +576,24 @@ impl Expression {
         }
     }
 
-    pub(crate) fn raw(&self) -> &[String; 6] {
-        &self.raw
+    /// Field text: second, minute, hour, dom, month, dow. Derived from the source text rather
+    /// than stored (a schedule is kept per job, so six strings each add up).
+    pub(crate) fn raw(&self) -> [&str; 6] {
+        let s = if self.src.starts_with('@') {
+            keyword(&self.src).unwrap_or("")
+        } else {
+            &self.src
+        };
+        let mut f = s.split(gofmt::is_space).filter(|f| !f.is_empty());
+        let mut out = [""; 6];
+        let start = if self.has_seconds { 0 } else { 1 };
+        if start == 1 {
+            out[0] = "0";
+        }
+        for slot in &mut out[start..] {
+            *slot = f.next().unwrap_or("");
+        }
+        out
     }
 
     pub(crate) fn dom_star(&self) -> bool {

@@ -1,7 +1,7 @@
 //! Supervises one running attempt from the calling thread: copies stdout/stderr into their
 //! tails, feeds stdin, notices the exit, and enforces the timeout, cancellation, kill grace and
 //! wait delay. One `poll` loop replaces the four helper threads (two readers, a stdin writer and
-//! a waiter) an attempt used to need, so a running job costs one thread and one 16 KiB buffer.
+//! a waiter) an attempt used to need, so a running job costs one thread and no buffer until it prints more than a line or two.
 use crate::proc::{self, WaitError};
 use crate::{Context, Output, Tail, Waited};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 /// delays it to this tick).
 const TICK: Duration = Duration::from_millis(250);
 
-/// Read buffer, shared by both streams.
+/// Read buffer for streams with a lot of output, shared by both streams.
 const BUF: usize = 16 << 10;
+/// First read buffer, on the stack.
+const SMALL: usize = 512;
 
 /// Where the attempt's streams go.
 pub(crate) struct Pipes<'a> {
@@ -44,8 +46,12 @@ struct Stream<'a, R> {
 
 impl<R: Read + AsFd> Stream<'_, R> {
     /// Reads everything available without blocking; closes the stream at EOF or on error.
-    fn drain(&mut self, buf: &mut [u8], err: &mut Option<WaitError>) {
+    /// Reads go to a small stack buffer first and to `big` (allocated on first need) only once
+    /// a stream has more to say, so the many jobs that print nothing cost no buffer at all.
+    fn drain(&mut self, big: &mut Vec<u8>, err: &mut Option<WaitError>) {
+        let mut small = [0u8; SMALL];
         while let Some(p) = self.pipe.as_mut() {
+            let buf: &mut [u8] = if big.is_empty() { &mut small } else { big };
             match p.read(buf) {
                 Ok(0) => self.pipe = None,
                 Ok(n) => {
@@ -59,7 +65,10 @@ impl<R: Read + AsFd> Stream<'_, R> {
                         )));
                         self.pipe = None;
                     }
-                    if n < buf.len() {
+                    let full = n == buf.len();
+                    if full && big.is_empty() {
+                        big.resize(BUF, 0);
+                    } else if !full {
                         return; // the pipe is (very likely) empty: save a read that would block
                     }
                 }
@@ -116,7 +125,7 @@ pub(crate) fn supervise(
         tail: p.err.0,
         tee: p.err.1,
     };
-    let mut buf = vec![0u8; BUF];
+    let mut buf = Vec::new();
     let mut err: Option<WaitError> = None;
     let mut status = None;
     let mut exited_at: Option<Instant> = None;

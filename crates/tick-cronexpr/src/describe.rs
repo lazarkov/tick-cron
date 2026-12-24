@@ -46,7 +46,7 @@ impl Expression {
 
     fn describe_time(&self) -> String {
         let raw = self.raw();
-        let (sec_raw, min_raw, hour_raw) = (raw[0].as_str(), raw[1].as_str(), raw[2].as_str());
+        let (sec_raw, min_raw, hour_raw) = (raw[0], raw[1], raw[2]);
         let (s, m, h) = (
             parse_digits(sec_raw),
             parse_digits(min_raw),
@@ -92,7 +92,7 @@ impl Expression {
 
     fn describe_days(&self) -> String {
         let raw = self.raw();
-        let (dom_raw, mon_raw, dow_raw) = (raw[3].as_str(), raw[4].as_str(), raw[5].as_str());
+        let (dom_raw, mon_raw, dow_raw) = (raw[3], raw[4], raw[5]);
         let dom = if dom_raw.starts_with("*/") {
             phrase(dom_raw, Unit::Dom)
         } else {

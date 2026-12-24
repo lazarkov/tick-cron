@@ -113,8 +113,11 @@ pub struct Scheduler {
     /// See [`Planner`].
     pub jump_threshold: Duration,
     pub backward_reset: Duration,
-    /// Wake at least this often to notice clock jumps (default 30s).
+    /// Wake at least this often to notice clock jumps (default 60s, as often as cron does).
     pub max_sleep: Duration,
+    /// Called when the scheduler goes idle: no job running and no fire for at least
+    /// [`IDLE_SLEEP`], once after each burst of activity (e.g. to give memory back).
+    pub on_idle: Option<Arc<dyn Fn() + Send + Sync>>,
     /// How long running jobs get after the context ends before being canceled (default 30s).
     pub shutdown_grace: Duration,
 
@@ -122,6 +125,13 @@ pub struct Scheduler {
     reload_tx: Sender<Vec<Job>>,
     reload_rx: Receiver<Vec<Job>>,
 }
+
+/// The shortest time to the next fire that counts as idle (see [`Scheduler::on_idle`]): a
+/// crontab that fires every minute keeps its memory warm instead of paying to fault it back.
+pub const IDLE_SLEEP: Duration = Duration::from_secs(5 * 60);
+
+/// Most threads parked before a fire time (see `Clock::landing`).
+const MAX_STANDBY: usize = 64;
 
 /// A job run handed to a thread.
 type Task = Box<dyn FnOnce() + Send>;
@@ -133,6 +143,10 @@ struct WaitGroup(Arc<(Mutex<usize>, Condvar)>);
 impl WaitGroup {
     fn add(&self) {
         *self.0.0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+    }
+
+    fn busy(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(|p| p.into_inner()) > 0
     }
 
     fn done(&self) {
@@ -184,6 +198,7 @@ impl Scheduler {
             jump_threshold: Duration::ZERO,
             backward_reset: Duration::ZERO,
             max_sleep: Duration::ZERO,
+            on_idle: None,
             shutdown_grace: Duration::ZERO,
             planner: Mutex::new(None),
             reload_tx,
@@ -222,7 +237,8 @@ impl Scheduler {
         };
         // The job set: the scheduler's own until a reload replaces it (no copy per job).
         let mut reloaded: Option<Vec<Job>> = None;
-        let (mut by_id, p) = self.build(&self.jobs, start, None);
+        // Planner position -> position in the job list.
+        let (mut slots, p) = self.build(&self.jobs, start, None);
         *self.lock_planner() = Some(p);
 
         let job_ctx = Context::new();
@@ -274,8 +290,10 @@ impl Scheduler {
             }
         }
 
+        // Set by anything that allocates or runs (start, a dispatch, a reload); cleared by on_idle.
+        let mut busy = true;
         let max_sleep = if self.max_sleep.is_zero() {
-            Duration::from_secs(30)
+            Duration::from_secs(60)
         } else {
             self.max_sleep
         };
@@ -292,7 +310,7 @@ impl Scheduler {
             }
             let jobs = reloaded.as_deref().unwrap_or(&self.jobs);
             for d in &due {
-                if let Some(&i) = by_id.get(&d.job_id) {
+                if let Some(&i) = slots.get(d.index) {
                     dispatch(
                         &jobs[i],
                         d.scheduled,
@@ -306,18 +324,27 @@ impl Scheduler {
             }
 
             standby.borrow_mut().take();
+            busy |= !due.is_empty() || !missed.is_empty();
 
             let mut sleep = max_sleep;
             if let Some(w) = wake {
                 let mut d = Duration::from_nanos(go::nanos_between(now, w).max(0) as u64);
                 let land = clk.landing();
-                if d > land {
-                    d -= land;
+                // Timers run late in proportion to the sleep (coalescing; a VM's clock), so a
+                // long sleep ends early by 1/64 of itself, and the short rest is slept again.
+                if d > land * 2 {
+                    let early = land + d / 64;
+                    d = if d > early * 2 { d - early } else { d - land };
                 }
                 sleep = sleep.min(d);
                 // The last short sleep before a fire: park one thread per job due then.
-                if !land.is_zero() && d < land && standby.borrow().is_none() {
-                    let n = self.lock_planner().as_ref().map_or(0, |p| p.due_at(w));
+                if !land.is_zero() && d <= land * 2 && standby.borrow().is_none() {
+                    // Capped: a fire with hundreds of jobs creates the rest on demand.
+                    let n = self
+                        .lock_planner()
+                        .as_ref()
+                        .map_or(0, |p| p.due_at(w))
+                        .min(MAX_STANDBY);
                     if n > 0 {
                         let (tx, rx) = crossbeam_channel::bounded::<Task>(0);
                         for _ in 0..n {
@@ -331,6 +358,17 @@ impl Scheduler {
                         *standby.borrow_mut() = Some(tx);
                     }
                 }
+            }
+            let until_fire = wake.map_or(Duration::MAX, |w| {
+                Duration::from_nanos(go::nanos_between(now, w).max(0) as u64)
+            });
+            if let Some(idle) = &self.on_idle
+                && busy
+                && until_fire >= IDLE_SLEEP
+                && !wg.busy()
+            {
+                idle();
+                busy = false;
             }
             let timer = clk.after(sleep);
             select! {
@@ -346,10 +384,11 @@ impl Scheduler {
                     let mut guard = self.lock_planner();
                     let (ids, p) = self.build(&new_jobs, now, guard.as_ref());
                     reloaded = Some(new_jobs);
-                    by_id = ids;
+                    slots = ids;
                     *guard = Some(p);
                     drop(guard);
-                    self.logf(&format!("scheduler: reloaded {} job(s)", by_id.len()));
+                    self.logf(&format!("scheduler: reloaded {} job(s)", slots.len()));
+                    busy = true;
                 }
             }
         }
@@ -366,24 +405,21 @@ impl Scheduler {
 
     /// Indexes jobs and makes a planner. Fire times already handled by `prev` (if any) or
     /// recorded in `history` are not repeated.
-    fn build(
-        &self,
-        jobs: &[Job],
-        now: Timestamp,
-        prev: Option<&Planner>,
-    ) -> (HashMap<String, usize>, Planner) {
-        let mut by_id = HashMap::with_capacity(jobs.len());
+    fn build(&self, jobs: &[Job], now: Timestamp, prev: Option<&Planner>) -> (Vec<usize>, Planner) {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(jobs.len());
+        let mut slots = Vec::with_capacity(jobs.len());
         let mut plan = Vec::new();
         let mut last: HashMap<String, Timestamp> = HashMap::new();
+        let prev_last = prev.map(Planner::last_fired_all).unwrap_or_default();
         for (i, j) in jobs.iter().enumerate() {
-            if by_id.contains_key(&j.id) {
+            if !seen.insert(j.id.as_str()) {
                 self.logf(&format!(
                     "scheduler: duplicate job ID {}: later entry ignored",
                     go::quote(&j.id)
                 ));
                 continue;
             }
-            by_id.insert(j.id.clone(), i);
+            slots.push(i);
             plan.push(PlanJob {
                 id: j.id.clone(),
                 schedule: j.schedule.clone(),
@@ -393,7 +429,7 @@ impl Scheduler {
                 continue;
             }
             let mut t = self.history.as_ref().and_then(|h| h(&j.id));
-            if let Some(lf) = prev.and_then(|p| p.last_fired(&j.id))
+            if let Some(&lf) = prev_last.get(j.id.as_str())
                 && t.is_none_or(|t| lf > t)
             {
                 t = Some(lf);
@@ -405,7 +441,7 @@ impl Scheduler {
         let mut p = Planner::new(plan, now, &|id| last.get(id).copied());
         p.jump_threshold = self.jump_threshold;
         p.backward_reset = self.backward_reset;
-        (by_id, p)
+        (slots, p)
     }
 
     fn drain(&self, wg: &WaitGroup, job_ctx: &Context) {

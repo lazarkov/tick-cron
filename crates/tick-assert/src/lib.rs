@@ -77,9 +77,60 @@ pub fn extract(annotations: &BTreeMap<String, String>) -> BTreeMap<String, Strin
         .collect()
 }
 
+/// Longest `expect.stdout~` pattern accepted.
+pub const MAX_REGEX_LEN: usize = 4096;
+/// Compiled size limit of an `expect.stdout~` pattern. The regex crate's default (10 MiB) lets
+/// a tiny pattern such as `(a{100}){100}{100}` cost tens of milliseconds to compile; checks of
+/// a job's output need nothing near that.
+const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+/// Most distinct patterns kept compiled; past it the cache starts over.
+const REGEX_CACHE: usize = 4096;
+
+/// The `expect.stdout~` pattern `v`, compiled once per process and size-limited. Crontab
+/// patterns are written by any user and checked by the root daemon on every run, so neither
+/// a costly compile nor its repetition may be left to the pattern's author. Errors are cached
+/// too.
+pub fn stdout_regex(v: &str) -> Result<std::sync::Arc<regex::Regex>, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Mutex<HashMap<String, Result<Arc<regex::Regex>, String>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    if v.len() > MAX_REGEX_LEN {
+        return Err(format!("pattern longer than {MAX_REGEX_LEN} bytes"));
+    }
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(r) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(v) {
+        return r.clone();
+    }
+    let r = regex::RegexBuilder::new(v)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map(Arc::new)
+        .map_err(|e| e.to_string());
+    let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if c.len() >= REGEX_CACHE {
+        c.clear();
+    }
+    c.insert(v.to_string(), r.clone());
+    r
+}
+
 /// Checks `expect.*` keys without running anything and returns one warning per problem
 /// (unknown key, unparsable value, missing `expect.file`). It never fails hard.
 pub fn validate(expect: &BTreeMap<String, String>) -> Vec<String> {
+    check(expect, true)
+}
+
+/// [`validate`] without compiling `expect.stdout~` patterns (only their length is checked).
+/// For the daemon's load path, which runs on the scheduler's thread for every user's crontab:
+/// a crontab of thousands of costly patterns would stall every user's jobs there. A bad
+/// pattern is reported when the job's run is checked, on the job's own thread.
+pub fn validate_quick(expect: &BTreeMap<String, String>) -> Vec<String> {
+    check(expect, false)
+}
+
+fn check(expect: &BTreeMap<String, String>, compile: bool) -> Vec<String> {
     let expect = extract(expect);
     let mut warns = Vec::new();
     for (k, v) in &expect {
@@ -88,7 +139,9 @@ pub fn validate(expect: &BTreeMap<String, String>) -> Vec<String> {
             KEY_FILE => glob::Pattern::new(v).err().map(|e| e.to_string()),
             KEY_NEWER => parse_duration(v).err(),
             KEY_MIN_SIZE => parse_size(v).err(),
-            KEY_STDOUT => regex::Regex::new(v).err().map(|e| e.to_string()),
+            KEY_STDOUT if compile => stdout_regex(v).err(),
+            KEY_STDOUT => (v.len() > MAX_REGEX_LEN)
+                .then(|| format!("pattern longer than {MAX_REGEX_LEN} bytes")),
             _ => {
                 warns.push(format!(
                     "unknown assertion {} (known: {})",
@@ -199,7 +252,7 @@ pub fn evaluate_with(
                         format!("{} is {} bytes, minimum {v} ({min} bytes)", a.path, a.size);
                 }
             },
-            _ => match regex::Regex::new(v) {
+            _ => match stdout_regex(v) {
                 Err(e) => ar.detail = format!("bad regex: {e}"),
                 Ok(re) => {
                     ar.ok = re.is_match(&r.stdout_tail);

@@ -1,4 +1,5 @@
 //! The control-plane persistence boundary (SQLite now, Postgres later).
+use crate::duration::go_quote;
 use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, HashSet};
 use tick_api::{Alert, AlertKind, AuditEntry, JobSpec, Run, RunStatus};
@@ -12,6 +13,10 @@ pub enum StoreError {
     /// The caller passed something the store refuses (e.g. a run without an ID).
     #[error("{0}")]
     Invalid(String),
+    /// A value that must be unique is taken: a ping token another job uses, or a run ID
+    /// another host reported.
+    #[error("{0}")]
+    Duplicate(String),
     /// The backend failed (I/O, SQL, corrupt row, closed store).
     #[error("{0}")]
     Backend(String),
@@ -58,7 +63,10 @@ pub struct JobDiff {
 /// - `upsert_jobs_diff` replaces the full job set of one host and reports the diff.
 ///   A job ID owned by another host yields [`StoreError::Conflict`] and changes nothing.
 /// - `put_run` upserts by run ID, but never regresses a finished run back to `started`
-///   (agents may deliver events out of order after spooling).
+///   (agents may deliver events out of order after spooling). A run ID stored for another
+///   host yields [`StoreError::Duplicate`] and changes nothing.
+/// - A non-empty `ping` annotation is unique across jobs: `upsert_jobs_diff` refuses a token
+///   another host's job (or another job of the same push) uses with [`StoreError::Duplicate`].
 /// - At most one alert is open per job+kind; `open_alert` returns the existing one.
 pub trait Store: Send + Sync {
     /// Legacy form of [`Store::upsert_jobs_diff`] stamped with the store's clock:
@@ -96,7 +104,8 @@ pub trait Store: Send + Sync {
     fn job_records(&self) -> StoreResult<Vec<JobRecord>>;
     /// One job by ID.
     fn job(&self, id: &str) -> StoreResult<Option<JobRecord>>;
-    /// The job whose `ping` annotation equals `token` (never matches "").
+    /// The job whose `ping` annotation equals `token` (never matches ""). Several matches
+    /// (a database from before tokens were unique) are [`StoreError::Duplicate`], never a guess.
     fn job_by_ping_token(&self, token: &str) -> StoreResult<Option<JobSpec>>;
     /// The most recent run of `job_id` still in status `started`.
     fn last_started_run(&self, job_id: &str) -> StoreResult<Option<Run>>;
@@ -114,6 +123,69 @@ pub trait Store: Send + Sync {
     fn put_host_token(&self, host: &str, token_hash: &str, at: Timestamp) -> StoreResult<()>;
     /// Resolves a token hash to its host.
     fn host_by_token_hash(&self, token_hash: &str) -> StoreResult<Option<String>>;
+    /// Deletes every token of `host`; returns how many there were.
+    fn revoke_host_tokens(&self, host: &str) -> StoreResult<usize>;
+    /// Deletes all but the newest `keep` runs of `job_id` (order of [`Store::runs`]);
+    /// returns how many were deleted.
+    fn trim_runs(&self, job_id: &str, keep: usize) -> StoreResult<usize>;
+    /// Deletes runs that started before `before`, except the newest run of each job (the
+    /// engine anchors the next expected fire time on it); returns how many were deleted.
+    fn delete_runs_before(&self, before: Timestamp) -> StoreResult<usize>;
+    /// How many distinct job IDs starting with `{host}:` have stored runs but are not in the
+    /// inventory (runs reported by `tick exec`, or for jobs since removed).
+    fn unregistered_run_jobs(&self, host: &str) -> StoreResult<usize>;
+    /// How many runs are stored for job IDs starting with `{host}:` (a host's namespace;
+    /// host names contain no `:`).
+    fn host_run_count(&self, host: &str) -> StoreResult<usize>;
+    /// Deletes the oldest runs (by `started`, ties by ID) of job IDs starting with `{host}:`
+    /// until at most `keep` are left, but never a job's newest run (the engine anchors the
+    /// next expected fire time on it), so more than `keep` may remain; returns how many were
+    /// deleted. Other hosts' runs are untouched.
+    fn trim_host_runs(&self, host: &str, keep: usize) -> StoreResult<usize>;
+}
+
+/// Whether a run already stored as `existing` may be replaced by `incoming`: only by the
+/// same host.
+pub fn check_run_owner(existing: &Run, incoming: &Run) -> StoreResult<()> {
+    if existing.host != incoming.host {
+        return Err(StoreError::Duplicate(format!(
+            "run id {} was reported by another host",
+            go_quote(&incoming.id)
+        )));
+    }
+    Ok(())
+}
+
+/// The ping tokens of `jobs` must differ from each other; `taken(token, job_id)` says
+/// whether a job of another host already uses one.
+pub(crate) fn check_ping_tokens(
+    jobs: &[JobSpec],
+    mut taken: impl FnMut(&str) -> StoreResult<bool>,
+) -> StoreResult<()> {
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for j in jobs {
+        let Some(tok) = j
+            .annotations
+            .get(tick_api::annotations::PING)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        if let Some(other) = seen.insert(tok, &j.id) {
+            return Err(StoreError::Duplicate(format!(
+                "jobs {} and {} have the same ping token; each job needs its own",
+                go_quote(other),
+                go_quote(&j.id)
+            )));
+        }
+        if taken(tok)? {
+            return Err(StoreError::Duplicate(format!(
+                "job {}: its ping token is already used by another job; generate a new one",
+                go_quote(&j.id)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two specs differ in anything an operator cares about.

@@ -102,7 +102,8 @@ pub fn check_aging(a: &Aging, today: i64) -> Result<(), Refusal> {
         // "password changed in future": accepted.
         return Ok(());
     }
-    let age = today - a.last_change;
+    // Saturating: the fields come from /etc/shadow and may hold any i64.
+    let age = today.saturating_sub(a.last_change);
     if age > a.max
         && age > a.inactive
         && age > a.max.saturating_add(a.inactive)
@@ -263,6 +264,13 @@ mod tests {
             inactive,
             expire,
         }
+    }
+
+    /// Extreme /etc/shadow fields neither panic nor wrap into "not expired" (fuzzer case).
+    #[test]
+    fn extreme_shadow_fields_do_not_overflow() {
+        let r = check_aging(&aging(i64::MIN, 0, 1, -1), 20_000);
+        assert!(r.is_err(), "{r:?}");
     }
 
     #[test]

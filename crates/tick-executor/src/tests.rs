@@ -1230,3 +1230,67 @@ fn reaper_never_steals_a_waited_childs_status() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     sweeper.join().unwrap();
 }
+
+/// Job cgroups, once per test process: root, a writable cgroup v2 hierarchy (a privileged
+/// container, or a delegated systemd unit) and a `nobody` account; otherwise the tests skip.
+#[cfg(target_os = "linux")]
+fn job_cgroups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !is_root() || proc::credential_for("nobody").ok().flatten().is_none() {
+            return false;
+        }
+        let msg = crate::cgroup::init(40);
+        eprintln!("{msg}");
+        msg.starts_with("other users' jobs run in their own cgroup")
+    })
+}
+
+/// A job that leaves its process group (`setsid`) does not outlive its timeout: the run's
+/// cgroup is killed with the group (a process group kill alone misses it, as under cron).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_timeout_kills_what_left_the_process_group() {
+    if !job_cgroups() {
+        return;
+    }
+    let mut t = test_spec(
+        "escape",
+        "setsid sh -c 'sleep 311' </dev/null >/dev/null 2>&1 & echo $!; sleep 311",
+    );
+    t.spec.user = "nobody".into();
+    t.spec.lock_dir = None;
+    t.spec.dir = "/".into();
+    t.spec.timeout = Duration::from_secs(1);
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::TimedOut, "{r:?}");
+    let pid: i32 = r.stdout_tail.trim().parse().expect("pid");
+    wait_until("the detached process was killed", || process_gone(pid));
+}
+
+/// One user's jobs together cannot start more processes than the cap (pids.max on the
+/// user's cgroup, or RLIMIT_NPROC without the pids controller), and the timeout still cleans
+/// up all of them.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_users_jobs_cannot_exceed_the_process_cap() {
+    if !job_cgroups() {
+        return;
+    }
+    let mut t = test_spec(
+        "forks",
+        "i=0; while [ $i -lt 100 ]; do sleep 312 & i=$((i+1)); done; \
+         cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/../pids.current; sleep 312",
+    );
+    t.spec.user = "nobody".into();
+    t.spec.lock_dir = None;
+    t.spec.dir = "/".into();
+    t.spec.timeout = Duration::from_secs(2);
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::TimedOut, "{r:?}");
+    assert!(r.stderr_tail.to_lowercase().contains("fork"), "{r:?}");
+    // With the pids controller (without it the cap is RLIMIT_NPROC, which has no counter).
+    if let Ok(n) = r.stdout_tail.trim().parse::<u64>() {
+        assert!(n <= 40, "{n} processes under a cap of 40");
+    }
+}

@@ -11,6 +11,10 @@ tick-controlplane = { path = "../tick-controlplane" }
 jiff.workspace = true
 thiserror.workspace = true
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+# Our own accept loop (header-read timeout, connection cap): the hyper axum already uses.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { workspace = true, features = ["signal"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

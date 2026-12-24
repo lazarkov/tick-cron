@@ -10,6 +10,7 @@ use crate::signals::{Changes, watch_targets};
 use crate::uplink::{Reporter, add_uplink_flags, local_zone_name, uplink_config};
 use crate::{App, journal_flag, local_time, status_str};
 use crossbeam_channel::{Receiver, Sender};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -74,6 +75,27 @@ pub fn cmd_run(app: &App, args: &[String]) -> i32 {
              (env {ENV_SENDMAIL})"
         ),
     );
+    fs.int(
+        "keep-mb-per-user",
+        (DEFAULT_OWNER_BUDGET >> 20) as i64,
+        "journal retention: most MiB of run output kept per crontab owner other than root; 0: no limit",
+    );
+    fs.int(
+        "max-jobs-per-user",
+        tick_scheduler::DEFAULT_MAX_PER_USER as i64,
+        "most runs in progress at once for one user other than root; 0: no limit",
+    );
+    fs.int(
+        "max-procs-per-user",
+        tick_executor::cgroup::DEFAULT_MAX_PROCS as i64,
+        "most processes at once from all jobs of one user other than root (cgroup pids.max, \
+         else RLIMIT_NPROC); 0: no limit",
+    );
+    fs.bool(
+        "no-cgroups",
+        false,
+        "do not put other users' jobs in cgroups of their own (Linux, as root)",
+    );
     add_uplink_flags(&mut fs, app);
     if app.parse_flags(&mut fs, args).is_err() {
         return 2;
@@ -110,6 +132,17 @@ pub fn cmd_run(app: &App, args: &[String]) -> i32 {
     };
     d.procs = Some(Arc::new(list_processes));
     d.sendmail = sendmail_path(&fs.get_str("sendmail"));
+    d.max_per_user = usize::try_from(fs.get_int("max-jobs-per-user")).unwrap_or(0);
+    d.owner_budget = u64::try_from(fs.get_int("keep-mb-per-user")).unwrap_or(0) << 20;
+    // Other users' jobs: a cgroup per run and a process cap per user (only root switches users).
+    if nix::unistd::geteuid().is_root() {
+        let max = u64::try_from(fs.get_int("max-procs-per-user")).unwrap_or(0);
+        if fs.get_bool("no-cgroups") {
+            tick_executor::cgroup::init_without_cgroups(max);
+        } else {
+            logf(&tick_executor::cgroup::init(max));
+        }
+    }
     // Orphans of jobs come to tick rather than to init (and as PID 1, in a container, they
     // would anyway): reap them, or they stay zombies (see `tick_executor::adopt_orphans`).
     if let Err(e) = tick_executor::adopt_orphans() {
@@ -175,7 +208,17 @@ pub struct Daemon {
     /// The sendmail that mails job output as cron does with `MAILTO`; `None` mails nothing.
     /// `tick run` uses `/usr/sbin/sendmail`; tests leave it unset (or point it at a fake).
     pub sendmail: Option<PathBuf>,
+    /// See `Scheduler::max_per_user`.
+    pub max_per_user: usize,
+    /// Most bytes of run text kept per crontab owner other than root (0: no limit); see
+    /// `tick_journal::Sqlite::prune_owner_bytes`.
+    pub owner_budget: u64,
 }
+
+/// Default for `Daemon::owner_budget`: 64 MiB.
+pub const DEFAULT_OWNER_BUDGET: u64 = 64 << 20;
+/// Run text recorded between two retention passes while the daemon runs.
+const PRUNE_EVERY_BYTES: u64 = 16 << 20;
 
 impl Daemon {
     pub fn new(srcs: Vec<Source>, journal_path: PathBuf, lock_dir: PathBuf, logf: LogFn) -> Daemon {
@@ -197,6 +240,8 @@ impl Daemon {
             uplink_timeout: Duration::ZERO,
             started: None,
             sendmail: None,
+            max_per_user: tick_scheduler::DEFAULT_MAX_PER_USER,
+            owner_budget: DEFAULT_OWNER_BUDGET,
         }
     }
 
@@ -255,6 +300,25 @@ impl Daemon {
         }
     }
 
+    /// Holds each owner to `owner_budget` (see [`Daemon::owner_budget`]); `owners` maps the
+    /// loaded job IDs to their owners.
+    fn prune_owners(
+        store: &tick_journal::Sqlite,
+        budget: u64,
+        owners: &Mutex<HashMap<String, String>>,
+        logf: &LogFn,
+    ) {
+        let owners = owners.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match store.prune_owner_bytes(budget, &|j| owners.get(j).cloned()) {
+            Err(e) => logf(&format!("journal prune: {e}")),
+            Ok(n) if n > 0 => logf(&format!(
+                "journal: pruned {n} run(s) of owners past their {} MiB",
+                budget >> 20
+            )),
+            Ok(_) => {}
+        }
+    }
+
     /// Schedules the crontabs until `ctx` ends.
     pub fn run(&self, app: &App, ctx: &Context) -> Result<(), String> {
         let logf = self.logf.clone();
@@ -266,21 +330,29 @@ impl Daemon {
         let store =
             Arc::new(tick_journal::Sqlite::open(&self.journal_path).map_err(|e| e.to_string())?);
         self.prune(&store);
+        // Job ID -> owner, for the per-owner budget; refreshed on every load.
+        let owners: Arc<Mutex<HashMap<String, String>>> = Arc::default();
 
         if let Some(up) = &self.up {
             up.start();
         }
         let load = {
-            let (app, srcs, dirs, up, lock_dir, logf) = (
+            let (app, srcs, dirs, up, lock_dir, logf, owners) = (
                 app.clone(),
                 self.srcs.clone(),
                 self.dirs.clone(),
                 self.up.clone(),
                 self.lock_dir.clone(),
                 logf.clone(),
+                owners.clone(),
             );
             Arc::new(move || -> Vec<Job> {
                 let l = load_jobs(&app, &Daemon::sources(&srcs, &dirs, &*logf));
+                *owners.lock().unwrap_or_else(|p| p.into_inner()) = l
+                    .jobs
+                    .iter()
+                    .map(|j| (j.id.clone(), j.owner.clone()))
+                    .collect();
                 for w in &l.warnings {
                     logf(w);
                 }
@@ -300,6 +372,7 @@ impl Daemon {
             })
         };
         let jobs = load();
+        Daemon::prune_owners(&store, self.owner_budget, &owners, &logf);
         let server = self
             .up
             .as_ref()
@@ -322,9 +395,23 @@ impl Daemon {
                 Arc::new(move |e: &tick_journal::Error| logf(&format!("journal: {e}")))
             },
         ));
+        // Bytes recorded since the last retention pass; the run that crosses
+        // PRUNE_EVERY_BYTES runs the next one (on its job thread, after it is written).
+        let since_prune = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let record: RecordFn = {
             let (writer, up, logf) = (writer.clone(), self.up.clone(), logf.clone());
+            let (store, owners, budget, since_prune) = (
+                store.clone(),
+                owners.clone(),
+                self.owner_budget,
+                since_prune.clone(),
+            );
             Arc::new(move |r: Run| {
+                use std::sync::atomic::Ordering::Relaxed;
+                let size = (r.stdout_tail.len() + r.stderr_tail.len() + r.reason.len()) as u64;
+                let due = budget > 0
+                    && r.status != RunStatus::Started
+                    && since_prune.fetch_add(size, Relaxed) + size >= PRUNE_EVERY_BYTES;
                 let failed = r.status != RunStatus::Started && r.status != RunStatus::Succeeded;
                 if failed {
                     logf(&format!(
@@ -338,6 +425,9 @@ impl Daemon {
                     up.record(&r);
                 }
                 writer.put(r);
+                if due && since_prune.swap(0, Relaxed) >= PRUNE_EVERY_BYTES {
+                    Daemon::prune_owners(&store, budget, &owners, &logf);
+                }
             })
         };
         let hook = {
@@ -374,6 +464,7 @@ impl Daemon {
         s.host = self.host.clone();
         s.logf = Some(logf.clone());
         s.shutdown_grace = self.shutdown_grace;
+        s.max_per_user = self.max_per_user;
         // Between fire times the agent hands its memory back (freed heap, resident code).
         s.on_idle = Some(Arc::new(tick_executor::release_free_memory));
         // Reload checks run on the scheduler's thread: on SIGHUP, when a watched crontab changes,

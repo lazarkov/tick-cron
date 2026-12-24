@@ -131,7 +131,7 @@ impl CrontabParser for MiniParser {
                 user,
                 command,
                 stdin,
-                env: f.env.clone(),
+                env: std::sync::Arc::new(f.env.clone()),
                 timezone: tz.clone(),
                 annotations: std::mem::take(&mut ann),
             });

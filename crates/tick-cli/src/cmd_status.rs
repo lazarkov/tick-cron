@@ -62,6 +62,7 @@ pub fn cmd_status(app: &App, args: &[String]) -> i32 {
     }
 
     let row = |a: &str, b: &str, c: &str, d: &str, e: &str| {
+        let [a, b, c, d, e] = [a, b, c, d, e].map(crate::cmd_logs::printable);
         format!("{a:<28} {b:<16} {c:<22} {d:<22} {e}\n")
     };
     let mut s = row("JOB", "SCHEDULE", "LAST RUN", "NEXT RUN", "LAST FAILURE");

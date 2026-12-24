@@ -2,8 +2,8 @@
 //! implementation's, so a database written by the Go tickd opens unchanged.
 use crate::duration::go_quote;
 use crate::store::{
-    JobDiff, JobRecord, Store, StoreError, StoreResult, diff_jobs, legacy_triple, merge_run,
-    schedule_changed, validate_run,
+    JobDiff, JobRecord, Store, StoreError, StoreResult, check_ping_tokens, check_run_owner,
+    diff_jobs, legacy_triple, merge_run, schedule_changed, validate_run,
 };
 use crate::{Clock, system_clock};
 use jiff::{SignedDuration, Timestamp};
@@ -89,6 +89,26 @@ pub struct SqliteStore {
 
 fn be(e: rusqlite::Error) -> StoreError {
     StoreError::Backend(format!("sqlite: {e}"))
+}
+
+/// Runs of one host namespace (see [`host_range`]): an index-only range count over
+/// `runs_job_started`.
+const HOST_RUN_COUNT_SQL: &str = "SELECT COUNT(*) FROM runs WHERE job_id >= ?1 AND job_id < ?2";
+
+/// Deletes the `?3` oldest runs of one host namespace that are not their job's newest.
+/// `runs_job_started (job_id, started, id)` covers the range scan, the sort and the "is there
+/// a newer run of this job" probe; the delete goes by primary key. No new index is needed,
+/// so a database stays openable by the Go tickd.
+const TRIM_HOST_RUNS_SQL: &str = "DELETE FROM runs WHERE id IN (
+    SELECT r.id FROM runs r WHERE r.job_id >= ?1 AND r.job_id < ?2
+      AND EXISTS (SELECT 1 FROM runs n WHERE n.job_id = r.job_id
+        AND (n.started > r.started OR (n.started = r.started AND n.id > r.id)))
+    ORDER BY r.started, r.id LIMIT ?3)";
+
+/// The job IDs of `host`'s namespace are exactly `lo <= job_id < hi`: they start with
+/// `{host}:`, host names contain no `:`, and `;` sorts right after `:`.
+fn host_range(host: &str) -> (String, String) {
+    (format!("{host}:"), format!("{host};"))
 }
 
 fn ts(t: Timestamp) -> i64 {
@@ -391,6 +411,16 @@ impl Store for SqliteStore {
                     )));
                 }
             }
+            check_ping_tokens(jobs, |tok| {
+                tx.query_row(
+                    "SELECT 1 FROM jobs WHERE ping_token = ? AND host <> ? LIMIT 1",
+                    params![tok, host],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map(|r| r.is_some())
+                .map_err(be)
+            })?;
             let old_specs: BTreeMap<String, JobSpec> =
                 old.iter().map(|(id, r)| (id.clone(), r.spec.clone())).collect();
             let d = diff_jobs(&old_specs, jobs);
@@ -458,10 +488,12 @@ impl Store for SqliteStore {
         if token.is_empty() {
             return self.with(|_| Ok(None));
         }
-        let q = format!("SELECT {JOB_COLS} FROM jobs WHERE ping_token = ? ORDER BY id LIMIT 1");
-        Ok(self
-            .with(|c| one(c, &q, &[&token], scan_job))?
-            .map(|r| r.spec))
+        let q = format!("SELECT {JOB_COLS} FROM jobs WHERE ping_token = ? LIMIT 2");
+        let mut found = self.with(|c| collect(c, &q, &[&token], scan_job))?;
+        if found.len() > 1 {
+            return Err(crate::memstore::ambiguous_ping());
+        }
+        Ok(found.pop().map(|r| r.spec))
     }
 
     fn put_run(&self, run: &Run) -> StoreResult<()> {
@@ -474,7 +506,10 @@ impl Store for SqliteStore {
                 &[&run.id],
                 scan_run,
             )? {
-                Some(ex) => merge_run(&ex, run),
+                Some(ex) => {
+                    check_run_owner(&ex, run)?;
+                    merge_run(&ex, run)
+                }
                 None => run.clone(),
             };
             let asr = if r.assertions.is_empty() {
@@ -697,6 +732,94 @@ impl Store for SqliteStore {
             )
             .optional()
             .map_err(be)
+        })
+    }
+
+    fn revoke_host_tokens(&self, host: &str) -> StoreResult<usize> {
+        self.with(|c| {
+            c.execute("DELETE FROM host_tokens WHERE host = ?", [host])
+                .map_err(be)
+        })
+    }
+
+    fn trim_runs(&self, job_id: &str, keep: usize) -> StoreResult<usize> {
+        let keep = i64::try_from(keep).unwrap_or(i64::MAX);
+        self.with(|c| {
+            // Cheap when under the limit: one index-only count.
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM runs WHERE job_id = ?",
+                    [job_id],
+                    |r| r.get(0),
+                )
+                .map_err(be)?;
+            if n <= keep {
+                return Ok(0);
+            }
+            c.execute(
+                "DELETE FROM runs WHERE job_id = ?1 AND id NOT IN (
+                    SELECT id FROM runs WHERE job_id = ?1 ORDER BY started DESC, id DESC LIMIT ?2)",
+                params![job_id, keep],
+            )
+            .map_err(be)
+        })
+    }
+
+    fn delete_runs_before(&self, before: Timestamp) -> StoreResult<usize> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM runs WHERE started < ?1 AND EXISTS (
+                    SELECT 1 FROM runs n WHERE n.job_id = runs.job_id
+                      AND (n.started > runs.started OR (n.started = runs.started AND n.id > runs.id)))",
+                [ts(before)],
+            )
+            .map_err(be)
+        })
+    }
+
+    fn unregistered_run_jobs(&self, host: &str) -> StoreResult<usize> {
+        // Job IDs of `host` are `host:...`; host names have no ':', so this range is exactly
+        // the host's (';' sorts right after ':') and the runs index serves it.
+        let (lo, hi) = host_range(host);
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(DISTINCT job_id) FROM runs WHERE job_id >= ?1 AND job_id < ?2
+                   AND job_id NOT IN (SELECT id FROM jobs)",
+                params![lo, hi],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| usize::try_from(n).unwrap_or(0))
+            .map_err(be)
+        })
+    }
+
+    fn host_run_count(&self, host: &str) -> StoreResult<usize> {
+        // The same namespace range as unregistered_run_jobs: an index-only count over
+        // runs_job_started.
+        let (lo, hi) = host_range(host);
+        self.with(|c| {
+            c.query_row(HOST_RUN_COUNT_SQL, params![lo, hi], |r| r.get::<_, i64>(0))
+                .map(|n| usize::try_from(n).unwrap_or(0))
+                .map_err(be)
+        })
+    }
+
+    fn trim_host_runs(&self, host: &str, keep: usize) -> StoreResult<usize> {
+        let (lo, hi) = host_range(host);
+        let keep = i64::try_from(keep).unwrap_or(i64::MAX);
+        self.with(|c| {
+            let tx = c.transaction().map_err(be)?;
+            let n: i64 = tx
+                .query_row(HOST_RUN_COUNT_SQL, params![lo, hi], |r| r.get(0))
+                .map_err(be)?;
+            if n <= keep {
+                return Ok(0);
+            }
+            let deleted = tx
+                .execute(TRIM_HOST_RUNS_SQL, params![lo, hi, n - keep])
+                .map_err(be)?;
+            tx.commit().map_err(be)?;
+            Ok(deleted)
         })
     }
 

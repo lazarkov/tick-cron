@@ -79,6 +79,8 @@ pub(crate) struct Limits {
     pub wait_delay: Duration,
     /// Time between SIGTERM and SIGKILL.
     pub kill_grace: Duration,
+    /// The run's cgroup, signaled with the process group (it also holds what left the group).
+    pub cgroup: Option<std::sync::Arc<crate::cgroup::Slot>>,
 }
 
 struct Stream<'a, R> {
@@ -155,6 +157,12 @@ pub(crate) fn supervise(
     lim: Limits,
 ) -> (Waited, bool, bool) {
     let pid = Some(child.id());
+    let signal = |kill: bool| {
+        proc::signal_group(pid, kill);
+        if let Some(c) = &lim.cgroup {
+            c.signal(kill);
+        }
+    };
     // A job without stdin data sees EOF at once, as under cron.
     let mut stdin = child
         .child()
@@ -228,12 +236,12 @@ pub(crate) fn supervise(
                 timed_out = lim.timeout.is_some_and(|t| now >= t);
                 canceled = !timed_out && ctx.is_done();
                 if timed_out || canceled {
-                    proc::signal_group(pid, false);
+                    signal(false);
                     kill = Some((now + lim.kill_grace, false));
                 }
             }
             Some((at, false)) if now >= at => {
-                proc::signal_group(pid, true);
+                signal(true);
                 kill = Some((at, true));
             }
             Some(_) => {}
@@ -289,7 +297,7 @@ pub(crate) fn supervise(
         }
     }
     if let Some((_, false)) = kill {
-        proc::signal_group(pid, true); // reap stragglers that ignored SIGTERM but left the shell
+        signal(true); // reap stragglers that ignored SIGTERM but left the shell
     }
     // The group will not be signaled again: only now may the shell's pid be freed.
     if unreaped {

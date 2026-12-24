@@ -28,6 +28,11 @@ struct Mutant {
     by_token: F<String, StoreResult<Option<String>>>,
     resolve_kind: F<(String, AlertKind, Timestamp), StoreResult<()>>,
     last_run: F<String, StoreResult<Option<Run>>>,
+    revoke: F<String, StoreResult<usize>>,
+    trim: F<(String, usize), StoreResult<usize>>,
+    unregistered: F<String, StoreResult<usize>>,
+    host_count: F<String, StoreResult<usize>>,
+    trim_host: F<(String, usize), StoreResult<usize>>,
 }
 
 impl Store for Mutant {
@@ -133,6 +138,68 @@ impl Store for Mutant {
             None => self.m.host_by_token_hash(hash),
         }
     }
+    fn revoke_host_tokens(&self, h: &str) -> StoreResult<usize> {
+        match &self.revoke {
+            Some(f) => f(&self.m, h.into()),
+            None => self.m.revoke_host_tokens(h),
+        }
+    }
+    fn trim_runs(&self, j: &str, keep: usize) -> StoreResult<usize> {
+        match &self.trim {
+            Some(f) => f(&self.m, (j.into(), keep)),
+            None => self.m.trim_runs(j, keep),
+        }
+    }
+    fn delete_runs_before(&self, before: Timestamp) -> StoreResult<usize> {
+        self.m.delete_runs_before(before)
+    }
+    fn unregistered_run_jobs(&self, h: &str) -> StoreResult<usize> {
+        match &self.unregistered {
+            Some(f) => f(&self.m, h.into()),
+            None => self.m.unregistered_run_jobs(h),
+        }
+    }
+    fn host_run_count(&self, h: &str) -> StoreResult<usize> {
+        match &self.host_count {
+            Some(f) => f(&self.m, h.into()),
+            None => self.m.host_run_count(h),
+        }
+    }
+    fn trim_host_runs(&self, h: &str, keep: usize) -> StoreResult<usize> {
+        match &self.trim_host {
+            Some(f) => f(&self.m, (h.into(), keep)),
+            None => self.m.trim_host_runs(h, keep),
+        }
+    }
+}
+
+/// Deletes the host's oldest runs one at a time until `keep` are left, newest runs included
+/// (the jobs must be in the inventory).
+fn trim_host_ignoring_newest(m: &MemStore, h: &str, keep: usize) -> StoreResult<usize> {
+    let prefix = format!("{h}:");
+    let jobs: Vec<String> = m
+        .jobs()?
+        .into_iter()
+        .map(|j| j.id)
+        .filter(|id| id.starts_with(&prefix))
+        .collect();
+    let mut deleted = 0;
+    while m.host_run_count(h)? > keep {
+        let mut oldest: Option<(Run, usize)> = None;
+        for j in &jobs {
+            let runs = m.runs(j, None, 0)?;
+            if let Some(last) = runs.last()
+                && oldest
+                    .as_ref()
+                    .is_none_or(|(o, _)| (last.started, &last.id) < (o.started, &o.id))
+            {
+                oldest = Some((last.clone(), runs.len()));
+            }
+        }
+        let Some((r, n)) = oldest else { break };
+        deleted += m.trim_runs(&r.job_id, n - 1)?;
+    }
+    Ok(deleted)
 }
 
 /// Whether check `name` fails (panics) against `s`.
@@ -328,6 +395,98 @@ fn suite_catches_broken_stores() {
             "rejects every token",
             Mutant {
                 by_token: Some(Box::new(|_, _| Ok(None))),
+                ..Default::default()
+            },
+        ),
+        (
+            "HostTokens",
+            "never revokes",
+            Mutant {
+                revoke: Some(Box::new(|_, _| Ok(0))),
+                ..Default::default()
+            },
+        ),
+        (
+            "RunOwner",
+            "lets another host's run through silently",
+            Mutant {
+                put_run: Some(Box::new(|m, r| match m.put_run(&r) {
+                    Err(StoreError::Duplicate(_)) => Ok(()),
+                    other => other,
+                })),
+                ..Default::default()
+            },
+        ),
+        (
+            "PingTokenUnique",
+            "accepts a taken ping token",
+            Mutant {
+                upsert: Some(Box::new(|m, (h, js, at)| {
+                    match m.upsert_jobs_diff(&h, &js, at) {
+                        Err(StoreError::Duplicate(_)) => Ok(JobDiff::default()),
+                        other => other,
+                    }
+                })),
+                ..Default::default()
+            },
+        ),
+        (
+            "RunRetention",
+            "never trims",
+            Mutant {
+                trim: Some(Box::new(|_, _| Ok(0))),
+                ..Default::default()
+            },
+        ),
+        (
+            "UnregisteredRunJobs",
+            "counts nothing",
+            Mutant {
+                unregistered: Some(Box::new(|_, _| Ok(0))),
+                ..Default::default()
+            },
+        ),
+        (
+            "HostRunCap",
+            "never trims a host",
+            Mutant {
+                trim_host: Some(Box::new(|_, _| Ok(0))),
+                ..Default::default()
+            },
+        ),
+        (
+            "HostRunCap",
+            "deletes a job's newest run",
+            Mutant {
+                trim_host: Some(Box::new(|m, (h, keep)| {
+                    trim_host_ignoring_newest(m, &h, keep)
+                })),
+                ..Default::default()
+            },
+        ),
+        (
+            "HostRunCap",
+            "trims the other hosts too",
+            Mutant {
+                trim_host: Some(Box::new(|m, (h, keep)| {
+                    let mut n = m.trim_host_runs(&h, keep)?;
+                    for other in ["h1", "h10", "h2"] {
+                        if other != h {
+                            n += m.trim_host_runs(other, keep)?;
+                        }
+                    }
+                    Ok(n)
+                })),
+                ..Default::default()
+            },
+        ),
+        (
+            "HostRunCap",
+            "counts a host by a prefix without ':'",
+            Mutant {
+                host_count: Some(Box::new(|m, h| {
+                    Ok(m.host_run_count(&h)? + m.host_run_count(&format!("{h}0"))?)
+                })),
                 ..Default::default()
             },
         ),

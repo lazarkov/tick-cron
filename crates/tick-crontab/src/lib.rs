@@ -99,8 +99,10 @@ pub struct Entry {
     pub command: String,
     /// Text after the first unescaped %, with the remaining % turned into newlines.
     pub stdin: String,
-    /// Environment in effect for this entry (accumulated env lines).
-    pub env: BTreeMap<String, String>,
+    /// Environment in effect for this entry (accumulated env lines). Entries that see the
+    /// same env lines share one map: copying it into every entry made a crontab of n env
+    /// lines and n jobs cost n² (a 150 kB file took gigabytes).
+    pub env: std::sync::Arc<BTreeMap<String, String>>,
     /// From CRON_TZ / TZ in effect; empty if none.
     pub timezone: String,
     /// From the preceding `# tick:` comment(s); `None` if there were none.
@@ -322,6 +324,9 @@ pub fn parse(mut reader: impl Read, path: &str, kind: Kind) -> File {
 }
 
 /// Parses a crontab held in memory.
+/// Most environment lines a crontab may have; the rest are ignored (with an error).
+pub const MAX_ENV_LINES: usize = 1000;
+
 pub fn parse_str(s: &str, path: &str, kind: Kind) -> File {
     parse(s.as_bytes(), path, kind)
 }
@@ -330,6 +335,9 @@ pub fn parse_str(s: &str, path: &str, kind: Kind) -> File {
 struct Parser {
     f: File,
     env: BTreeMap<String, String>,
+    /// `env` as the entries share it; `None` after an env line changed it.
+    shared_env: Option<std::sync::Arc<BTreeMap<String, String>>>,
+    env_lines: usize,
     cron_tz: String,
     tz: String,
     crlf: bool,
@@ -422,7 +430,18 @@ impl Parser {
     }
 
     fn set_env(&mut self, n: usize, name: &str, value: &str) {
+        self.env_lines += 1;
+        if self.env_lines > MAX_ENV_LINES {
+            if self.env_lines == MAX_ENV_LINES + 1 {
+                self.error(
+                    n,
+                    format!("more than {MAX_ENV_LINES} environment lines: the rest are ignored"),
+                );
+            }
+            return;
+        }
         self.env.insert(name.to_string(), value.to_string());
+        self.shared_env = None;
         self.f.env.insert(name.to_string(), value.to_string());
         if value.contains('$') && name != "CRON_TZ" && name != "TZ" {
             self.warn(
@@ -585,7 +604,10 @@ impl Parser {
         e.command = command;
         e.stdin = stdin;
         e.timezone = self.timezone().to_string();
-        e.env = self.env.clone();
+        e.env = self
+            .shared_env
+            .get_or_insert_with(|| std::sync::Arc::new(self.env.clone()))
+            .clone();
         e.annotations = annotations;
         self.f.entries.push(e);
     }

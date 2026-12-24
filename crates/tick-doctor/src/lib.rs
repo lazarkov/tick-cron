@@ -805,6 +805,11 @@ fn login_shell_env_inner(
         .stderr(Stdio::null());
     if let Some(c) = cred {
         cmd.env_clear();
+        // Another user's shell must not reach root's terminal: from its rc files a background
+        // process could open /dev/tty and type commands into root's shell (TIOCSTI). It gets
+        // its own session (no controlling terminal) and process group, and the whole group is
+        // killed once its environment is read.
+        tick_executor::proc::set_process_group(&mut cmd);
         tick_executor::proc::apply_credential(&mut cmd, c);
     }
     for (k, v) in overrides {
@@ -833,7 +838,37 @@ fn login_shell_env_inner(
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut err: Option<String> = None;
+    let pid = child.id();
+    // Kills what is left of another user's shell: before it is reaped, so the group id cannot
+    // belong to anyone else yet.
+    let end_group = || {
+        if cred.is_some() {
+            tick_executor::proc::signal_group(Some(pid), true);
+        }
+    };
     loop {
+        let gone = if cred.is_some() {
+            tick_executor::proc::exited_unreaped(pid)
+        } else {
+            None
+        };
+        if gone == Some(false) {
+            if ctx.is_done() || Instant::now() >= deadline {
+                end_group();
+                let _ = child.kill();
+                let _ = child.wait();
+                err = Some(
+                    ctx.err()
+                        .map_or("signal: killed".to_string(), |e| e.to_string()),
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        if gone == Some(true) {
+            end_group();
+        }
         match child.try_wait() {
             Ok(Some(st)) => {
                 if !st.success() {
@@ -849,6 +884,7 @@ fn login_shell_env_inner(
             }
         }
         if ctx.is_done() || Instant::now() >= deadline {
+            end_group();
             let _ = child.kill();
             let _ = child.wait();
             err = Some(

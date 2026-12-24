@@ -461,3 +461,34 @@ fn apply_with_uses_the_given_search() {
     assert_eq!(r.status, RunStatus::Failed);
     assert_eq!(r.reason, "assertion failed: expect.file: permission denied");
 }
+
+/// A user's `expect.stdout~` costs the root daemon one small, size-limited compile, not one
+/// 10 MiB compile per run.
+#[test]
+fn costly_patterns_are_refused_and_compiled_once() {
+    let bomb = "(abcdefghij){100}{100}{90}";
+    let t = std::time::Instant::now();
+    let e = stdout_regex(bomb).unwrap_err();
+    assert!(e.contains("size limit"), "{e}");
+    for _ in 0..1000 {
+        assert!(stdout_regex(bomb).is_err());
+    }
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        t.elapsed()
+    );
+    let mut m = BTreeMap::new();
+    m.insert("expect.stdout~".to_string(), bomb.to_string());
+    assert!(
+        validate(&m).iter().any(|w| w.contains("size limit")),
+        "{:?}",
+        validate(&m)
+    );
+    assert!(stdout_regex(&"a".repeat(MAX_REGEX_LEN + 1)).is_err());
+    let ok = stdout_regex("^backup (ok|done)$").unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &ok,
+        &stdout_regex("^backup (ok|done)$").unwrap()
+    ));
+}

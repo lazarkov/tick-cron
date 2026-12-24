@@ -217,13 +217,37 @@ async fn router() {
         "default route not webhook-only"
     );
 
-    n.job.annotations = [("alert".to_string(), "slack:#ops".to_string())].into();
+    // A job's alert= (written by the host's agent) may not pick a Slack channel or user: the
+    // route is rejected and the default route applies. The operator's default route may.
+    for literal in ["slack:#ops", "slack:@ceo", "slack:C0123"] {
+        n.job.annotations = [("alert".to_string(), literal.to_string())].into();
+        web.reset();
+        r.notify(&n).await.unwrap();
+        assert!(
+            slack.calls() == 0 && web.all().len() == 1,
+            "{literal}: slack calls={} webhook={}",
+            slack.calls(),
+            web.all().len()
+        );
+        let plan = r.plan(&n.job);
+        assert!(
+            plan.fallback
+                && plan.rejected.len() == 1
+                && plan.rejected[0].contains("is not allowed in alert="),
+            "{literal}: {plan:?}"
+        );
+    }
+    let operator = Router {
+        default: "slack:#ops".into(),
+        ..r.clone()
+    };
+    assert!(operator.check(&operator.default).is_empty());
     web.reset();
-    r.notify(&n).await.unwrap();
+    operator.notify(&test_notification()).await.unwrap();
     let p: SlackPayload = slack.last();
     assert!(
         p.channel == "#ops" && web.all().is_empty(),
-        "slack route: payload={p:?} webhook={}",
+        "operator slack route: payload={p:?} webhook={}",
         web.all().len()
     );
 
@@ -429,14 +453,17 @@ async fn named_destinations() {
             && slack.calls() == 0
     );
 
-    // Duplicates are delivered once; a channel literal still works next to names.
+    // Duplicates are delivered once; a channel literal is rejected next to names (the
+    // default webhook route is added), the bare slack route still works.
     r.notify(&with_alert("email:ops,email:ops,slack:#ops,slack"))
         .await
         .unwrap();
     assert_eq!(ops.all().len(), 2);
-    assert_eq!(slack.calls(), 2);
+    assert_eq!(slack.calls(), 1);
+    assert_eq!(web.all().len(), 1, "fallback to the default route");
     let p: SlackPayload = slack.last();
     assert_eq!(p.channel, "#general", "bare slack uses the default channel");
+    web.reset();
 
     // With Slack names configured, a bare word must be one of them.
     let plan = r.plan(&with_alert("slack:ops,email:ops").job);
@@ -538,16 +565,20 @@ async fn rejected_routes_without_a_default_fail_and_delivery_errors_are_joined()
     r.notify(&with_alert("bogus")).await.unwrap();
     let plan = r.plan(&with_alert("bogus").job);
     assert!(plan.fallback && plan.routes[0].description == "no alerts");
-    // Legacy: without Slack names, slack:X is a channel literal.
+    // Legacy: without Slack names, slack:X is a channel literal, for the operator's default
+    // route only; in alert= it is rejected.
     let slack = Hook::start(0, 0).await;
     r.slack = Some(SlackNotifier::new(&slack.url, ""));
     r.notify(&with_alert("slack:C0123,slack")).await.unwrap();
     let p: SlackPayload = slack.last();
     assert_eq!(p.channel, "");
     let plan = r.plan(&with_alert("slack:C0123,slack").job);
+    assert_eq!(plan.routes[0].description, "Slack, the webhook's channel");
+    assert!(plan.rejected[0].contains("\"C0123\" is not allowed in alert="));
+    assert_eq!(slack.calls(), 1);
+    r.default = "slack:C0123".into();
+    let plan = r.plan(&test_notification().job);
     assert_eq!(plan.routes[0].description, "Slack channel C0123");
-    assert_eq!(plan.routes[1].description, "Slack, the webhook's channel");
-    assert_eq!(slack.calls(), 2);
 }
 
 #[tokio::test]

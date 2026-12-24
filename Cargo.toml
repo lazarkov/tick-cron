@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.89"
 
 # Shared pins. Crates may add their own dependencies in their own Cargo.toml;
 # only add here when two or more crates need the same version.

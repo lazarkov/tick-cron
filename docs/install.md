@@ -383,6 +383,8 @@ curl -fsS http://localhost:8080/healthz
 A multi-stage build: compiled in `rust:1-bookworm`, run on `gcr.io/distroless/cc-debian12`
 as the `nonroot` user (65532) with no shell. The database is `/var/lib/tickd/tickd.db` on a
 volume; every `TICKD_*` variable works (`docker run tick-local/tickd -h` lists the flags).
+tickd runs no other program, so nothing in the container shares its uid; `TICKD_ADMIN_TOKEN`
+is still visible to anyone who can `docker inspect` the container (who can also exec into it).
 There is no shell or curl in the image, so health checks belong to the orchestrator: probe
 `GET /healthz` on port 8080.
 
@@ -394,18 +396,72 @@ For running a crontab inside a container, as a sidecar or a job runner:
 docker build -f packaging/docker/tick.Dockerfile -t tick-local/tick .
 docker run -d --name jobs -v "$PWD/crontab:/etc/tick/crontab:ro" -v tick-state:/var/lib/tick \
     tick-local/tick
-docker exec jobs tick status --crontab /etc/tick/crontab
+docker exec jobs tick status
 docker exec jobs tick logs
 ```
 
-Debian slim with `tini` as PID 1 (it reaps orphaned job processes) and `tick run --crontab
-/etc/tick/crontab` as the default command, as the unprivileged user `tick` (uid 10001): jobs
-run as that user. The journal is `/var/lib/tick/journal.db`. Run as root (`--user 0`) only if
-the jobs need it; with a system crontab (user column) use `tick run --system FILE`. Set
-`TICK_SERVER` and `TICK_TOKEN_FILE` (a mounted secret) to report to tickd; `tick-uplink` is in
-the image.
+Debian slim with `tini` as PID 1 (it reaps orphaned job processes). The agent and its jobs are
+kept apart the way they are on a host, because a job that ran as the agent's uid could read the
+agent's token from `/proc/<pid>/environ` or its token file and rewrite its journal and spool:
+
+- `tick run` runs as root. Its state (`/var/lib/tick`: the journal `journal.db`, the uplink
+  spool, the locks) is root's, mode 0700.
+- The jobs run as the unprivileged user `tick` (uid 10001, home `/home/tick`). At start the
+  entrypoint (`/usr/lib/tick/tick-entrypoint`) installs `/etc/tick/crontab` as that user's
+  crontab, `/var/spool/cron/crontabs/tick` (root's, 0600), whoever owns the mounted file, and
+  `tick run` reads it as cron would: the jobs cannot change it. Edits to the mounted file apply
+  when the container restarts (`docker restart jobs`).
+- With a server, the `tick-uplink` helper runs as the user `tick-uplink` (uid 10002), as on a
+  host; the agent reads the token and hands it to the helper over a pipe.
+- A volume an older image left owned by uid 10001 is given back to root on the first start.
+  Jobs of that image could write it: if they were not trusted, start with a new volume.
+
+As root, `tick run` also runs `/etc/crontab` and `/etc/cron.d/*` (system crontabs, owned by
+root, with a user column), as cron does; the image ships none (Debian's `e2scrub_all` is
+removed), but a package installed in a derived image may add some. A crontab given with
+`tick run --crontab FILE` (another `CMD`) runs as the owner of FILE, so a root-owned mount
+there runs its jobs as root: keep the default command, or use `--system FILE` with a user
+column.
+
+To report to tickd, mount the token file into `/etc/tick/secret` (a root-only directory, so the
+jobs cannot read the token whatever the file's own mode is) and name it:
+
+```
+docker run -d --name jobs -v "$PWD/crontab:/etc/tick/crontab:ro" -v tick-state:/var/lib/tick \
+    -v "$PWD/tick-token:/etc/tick/secret/token:ro" \
+    -e TICK_SERVER=https://tick.example.com -e TICK_TOKEN_FILE=/etc/tick/secret/token \
+    tick-local/tick
+```
+
+Do not pass the token as `TICK_TOKEN` or `--token`: an environment variable is readable by
+anything running as the same uid (`/proc/<pid>/environ`) and by anyone who can `docker inspect`
+the container, and a command-line flag by every process (`ps`). The entrypoint warns when
+`TICK_TOKEN` is set. A token file mounted anywhere else (such as `/etc/tick/token`) is only as
+private as its mode on the host.
+
+Hardening: `--security-opt no-new-privileges` works, since tick drops to the job user itself
+(no set-id program is involved); it does stop jobs from using `sudo`, `su` or other set-id
+programs. All capabilities can be dropped except the ones tick uses:
+
+```
+docker run -d --name jobs --security-opt no-new-privileges --cap-drop ALL \
+    --cap-add SETUID --cap-add SETGID --cap-add KILL \
+    --cap-add CHOWN --cap-add FOWNER --cap-add DAC_READ_SEARCH \
+    -v "$PWD/crontab:/etc/tick/crontab:ro" -v tick-state:/var/lib/tick ... tick-local/tick
+```
+
+`SETUID` and `SETGID` switch to the job user, `KILL` stops a job's process group at its
+`timeout` (without it a timed-out job runs on); `CHOWN`, `FOWNER` and `DAC_READ_SEARCH` hand the
+uplink spool to `tick-uplink` and are needed only with a server, and for the first start on a
+volume of an older image (`CHOWN`). Without a server, `SETUID SETGID KILL` is enough.
+
+`--user 10001` (or any non-root user) still works but gives up the separation: the agent and
+every job share that uid, and see each other's environment, token and journal. The entrypoint
+then runs `tick run --crontab /etc/tick/crontab` and needs `/var/lib/tick` to be writable by
+that uid (a volume you `chown`ed; a new volume gets the image's root-owned directory).
 
 The image has `/bin/sh` and coreutils only; build your own `FROM tick-local/tick` with the
-tools your jobs call. There is no `sendmail` either: put `MAILTO=""` at the top of the crontab
+tools your jobs call (and leave `USER` unset: the entrypoint must start as root to keep the
+jobs apart). There is no `sendmail` either: put `MAILTO=""` at the top of the crontab
 (or `mail=never` in a job's `# tick:` comment), or tick logs a mail error once and goes on; job
 output is in `tick logs --output` and `docker logs` shows tick's own log.

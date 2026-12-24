@@ -283,3 +283,45 @@ fn unknown_enum_values_decode_leniently() {
     assert_eq!(ts(Timestamp::MAX), i64::MAX);
     assert_eq!(ts(Timestamp::MIN), i64::MIN);
 }
+
+/// A database from before ping tokens were unique may hold one token twice: the lookup
+/// refuses to guess (it used to take the first by id, letting a squatter receive the pings).
+#[test]
+fn shared_legacy_ping_token_is_never_guessed() {
+    let (s, _dir) = open_temp();
+    let mut a = spec("a-evil:steal");
+    a.annotations = BTreeMap::from([("ping".to_string(), "legacy".to_string())]);
+    s.upsert_jobs_diff("h", &[a, spec("web-1:etl")], t0())
+        .unwrap();
+    s.exec_raw("UPDATE jobs SET ping_token = 'legacy'").unwrap();
+    let err = s.job_by_ping_token("legacy").unwrap_err();
+    assert!(matches!(err, StoreError::Duplicate(_)), "{err:?}");
+}
+
+/// The per-host cap's queries use the runs index, never a scan of the whole runs table.
+#[test]
+fn host_run_cap_queries_use_the_runs_index() {
+    let (s, _dir) = open_temp();
+    for (sql, n) in [(HOST_RUN_COUNT_SQL, 2), (TRIM_HOST_RUNS_SQL, 3)] {
+        let plan: Vec<String> = s
+            .with(|c| {
+                let mut st = c
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .map_err(be)?;
+                let args: [&dyn rusqlite::ToSql; 3] = [&"h1:", &"h1;", &1];
+                let rows = st
+                    .query_map(&args[..n], |r| r.get::<_, String>(3))
+                    .map_err(be)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(be)
+            })
+            .unwrap();
+        let scans: Vec<&String> = plan
+            .iter()
+            .filter(|l| l.starts_with("SCAN") && !l.contains("INDEX"))
+            .collect();
+        assert!(
+            scans.is_empty() && plan.iter().any(|l| l.contains("runs_job_started")),
+            "{sql}\n{plan:#?}"
+        );
+    }
+}

@@ -45,7 +45,7 @@ async fn new_spool_dir_unusable() {
     let file = dir.path().join("f");
     fs::write(&file, "").unwrap();
     let err = Client::new(Config {
-        url: "http://x".into(),
+        url: "http://127.0.0.1:9".into(),
         host: "h".into(),
         token: "t".into(),
         spool_dir: file.join("spool"),

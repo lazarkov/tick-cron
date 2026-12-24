@@ -29,6 +29,11 @@ pub const CASES: &[(&str, Check)] = &[
     ("AlertDedupeResolve", alerts),
     ("Audit", audit),
     ("HostTokens", host_tokens),
+    ("RunOwner", run_owner),
+    ("PingTokenUnique", ping_token_unique),
+    ("RunRetention", run_retention),
+    ("UnregisteredRunJobs", unregistered_run_jobs),
+    ("HostRunCap", host_run_cap),
 ];
 
 /// Runs check `name` against `s`, then closes `s`. Panics if the check fails or does not exist.
@@ -66,7 +71,12 @@ macro_rules! store_conformance {
             durations "Durations",
             alert_dedupe_resolve "AlertDedupeResolve",
             audit "Audit",
-            host_tokens "HostTokens"
+            host_tokens "HostTokens",
+            run_owner "RunOwner",
+            ping_token_unique "PingTokenUnique",
+            run_retention "RunRetention",
+            unregistered_run_jobs "UnregisteredRunJobs",
+            host_run_cap "HostRunCap"
         );
     };
     (@each $ctor:expr; $($fn_name:ident $check:literal),*) => {
@@ -506,6 +516,203 @@ fn host_tokens(s: &dyn Store) {
         s.host_by_token_hash("nope").unwrap().is_none(),
         "unknown hash matched"
     );
+    s.put_host_token("web1", "hash2", t0()).unwrap();
+    s.put_host_token("web2", "hash3", t0()).unwrap();
+    assert_eq!(s.revoke_host_tokens("web1").unwrap(), 2);
+    assert!(
+        s.host_by_token_hash("hash1").unwrap().is_none()
+            && s.host_by_token_hash("hash2").unwrap().is_none(),
+        "revoked token still valid"
+    );
+    assert_eq!(
+        s.host_by_token_hash("hash3").unwrap().as_deref(),
+        Some("web2"),
+        "revoking web1 touched web2"
+    );
+    assert_eq!(s.revoke_host_tokens("web1").unwrap(), 0);
+}
+
+/// A run ID reported by one host cannot be replaced by another.
+fn run_owner(s: &dyn Store) {
+    s.put_run(&run("r", "h1:j", t0(), RunStatus::Failed))
+        .unwrap();
+    let mut forged = run("r", "h2:x", t0(), RunStatus::Succeeded);
+    forged.host = "h2".into();
+    let err = s.put_run(&forged).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Duplicate(_)),
+        "foreign overwrite: {err:?}"
+    );
+    let got = s.last_run("h1:j").unwrap().expect("run");
+    assert!(
+        got.status == RunStatus::Failed && got.host == "h1",
+        "replaced by another host: {got:?}"
+    );
+    assert!(s.last_run("h2:x").unwrap().is_none());
+}
+
+/// Ping tokens are unique across jobs; a push may move a host's own token between its jobs.
+fn ping_token_unique(s: &dyn Store) {
+    let with = |host: &str, id: &str, tok: &str| {
+        let mut j = job(host, id, "@daily");
+        j.annotations = ann("ping", tok);
+        j
+    };
+    s.upsert_jobs_diff("h1", &[with("h1", "h1:a", "tok")], t0())
+        .unwrap();
+    let err = s
+        .upsert_jobs_diff("h2", &[with("h2", "h2:b", "tok")], t0())
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Duplicate(_)),
+        "another host took a ping token: {err:?}"
+    );
+    assert!(s.job("h2:b").unwrap().is_none(), "conflicting push applied");
+    let err = s
+        .upsert_jobs_diff(
+            "h2",
+            &[with("h2", "h2:b", "t2"), with("h2", "h2:c", "t2")],
+            t0(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Duplicate(_)),
+        "one push, two jobs, one token: {err:?}"
+    );
+    // The owner may move its token to another of its jobs.
+    s.upsert_jobs_diff("h1", &[with("h1", "h1:z", "tok")], t0())
+        .unwrap();
+    let got = s.job_by_ping_token("tok").unwrap();
+    assert!(got.is_some_and(|j| j.id == "h1:z"), "moved token");
+}
+
+/// trim_runs keeps the newest N; delete_runs_before keeps each job's newest run.
+fn run_retention(s: &dyn Store) {
+    for i in 0..5u8 {
+        let at = t0() + hours(i64::from(i));
+        s.put_run(&run(&format!("j{i}"), "j", at, RunStatus::Succeeded))
+            .unwrap();
+        s.put_run(&run(&format!("k{i}"), "k", at, RunStatus::Succeeded))
+            .unwrap();
+    }
+    assert_eq!(s.trim_runs("j", 10).unwrap(), 0);
+    assert_eq!(s.trim_runs("j", 2).unwrap(), 3);
+    let left: Vec<String> = s
+        .runs("j", None, 0)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(left, ["j4", "j3"], "trim kept the wrong runs");
+    assert_eq!(s.runs("k", None, 0).unwrap().len(), 5, "trim touched job k");
+    // Everything is old: only each job's newest run survives.
+    let n = s.delete_runs_before(t0() + hours(100)).unwrap();
+    assert_eq!(n, 1 + 4, "deleted {n}");
+    let ids = |j: &str| -> Vec<String> {
+        s.runs(j, None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    };
+    assert_eq!(ids("j"), ["j4"]);
+    assert_eq!(ids("k"), ["k4"]);
+    s.put_run(&run("k5", "k", t0() + hours(5), RunStatus::Succeeded))
+        .unwrap();
+    assert_eq!(s.delete_runs_before(t0() + hours(5)).unwrap(), 1);
+    assert_eq!(ids("k"), ["k5"]);
+    assert_eq!(s.delete_runs_before(t0()).unwrap(), 0);
+}
+
+/// Distinct job IDs of a host with runs but no inventory entry.
+fn unregistered_run_jobs(s: &dyn Store) {
+    s.upsert_jobs_diff("h1", &[job("h1", "h1:known", "@daily")], t0())
+        .unwrap();
+    for (id, j) in [
+        ("1", "h1:known"),
+        ("2", "h1:adhoc"),
+        ("3", "h1:adhoc"),
+        ("4", "h1:other"),
+        ("5", "h10:x"),
+        ("6", "h2:y"),
+    ] {
+        s.put_run(&run(id, j, t0(), RunStatus::Succeeded)).unwrap();
+    }
+    assert_eq!(s.unregistered_run_jobs("h1").unwrap(), 2);
+    assert_eq!(s.unregistered_run_jobs("h10").unwrap(), 1);
+    assert_eq!(s.unregistered_run_jobs("h3").unwrap(), 0);
+}
+
+/// host_run_count counts a host's namespace; trim_host_runs deletes its oldest runs first,
+/// never a job's newest, and leaves other hosts (also `h10`, which shares a prefix) alone.
+fn host_run_cap(s: &dyn Store) {
+    let jobs = [
+        job("h1", "h1:a", "@hourly"),
+        job("h1", "h1:b", "@daily"),
+        job("h1", "h1:c", "@hourly"),
+    ];
+    s.upsert_jobs_diff("h1", &jobs, t0()).unwrap();
+    s.upsert_jobs_diff("h2", &[job("h2", "h2:y", "@hourly")], t0())
+        .unwrap();
+    for i in 0..5 {
+        s.put_run(&run(
+            &format!("a{i}"),
+            "h1:a",
+            t0() + hours(i),
+            RunStatus::Succeeded,
+        ))
+        .unwrap();
+    }
+    // h1:b's only run is the host's oldest, and must survive.
+    s.put_run(&run("b0", "h1:b", t0() - hours(1), RunStatus::Succeeded))
+        .unwrap();
+    s.put_run(&run("c0", "h1:c", t0() + hours(10), RunStatus::Succeeded))
+        .unwrap();
+    s.put_run(&run("c1", "h1:c", t0() + hours(11), RunStatus::Started))
+        .unwrap();
+    for i in 0..3 {
+        let at = t0() - hours(50 + i);
+        s.put_run(&run(&format!("x{i}"), "h10:x", at, RunStatus::Succeeded))
+            .unwrap();
+        s.put_run(&run(&format!("y{i}"), "h2:y", at, RunStatus::Succeeded))
+            .unwrap();
+    }
+    let count = |h: &str| s.host_run_count(h).unwrap();
+    assert_eq!(
+        (count("h1"), count("h10"), count("h2"), count("h")),
+        (8, 3, 3, 0),
+        "host_run_count of h1, h10, h2, h"
+    );
+    let ids = |j: &str| -> Vec<String> {
+        s.runs(j, None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    };
+    assert_eq!(
+        s.trim_host_runs("h1", 8).unwrap(),
+        0,
+        "trimmed under the cap"
+    );
+    assert_eq!(s.trim_host_runs("h1", 4).unwrap(), 4);
+    assert_eq!(ids("h1:a"), ["a4"], "the oldest runs go first");
+    assert_eq!(ids("h1:b"), ["b0"], "a job's newest run was deleted");
+    assert_eq!(ids("h1:c"), ["c1", "c0"]);
+    // Only c0 is not some job's newest run.
+    assert_eq!(s.trim_host_runs("h1", 1).unwrap(), 1);
+    assert_eq!(s.trim_host_runs("h1", 0).unwrap(), 0);
+    assert_eq!(
+        (ids("h1:a"), ids("h1:b"), ids("h1:c")),
+        (vec!["a4".into()], vec!["b0".into()], vec!["c1".to_string()]),
+        "each job keeps its newest run"
+    );
+    assert_eq!(count("h1"), 3);
+    assert_eq!(ids("h10:x"), ["x0", "x1", "x2"], "h10 was trimmed with h1");
+    assert_eq!(ids("h2:y"), ["y0", "y1", "y2"], "h2 was trimmed");
+    assert_eq!(s.trim_host_runs("h2", 1).unwrap(), 2);
+    assert_eq!(ids("h2:y"), ["y0"]);
+    assert_eq!(count("h10"), 3);
 }
 
 #[cfg(test)]

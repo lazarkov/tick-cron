@@ -42,8 +42,9 @@ pub struct Entry {
     pub command: String,
     /// The text after it, with `%` turned into newlines.
     pub stdin: String,
-    /// The crontab's env lines in effect for this entry.
-    pub env: BTreeMap<String, String>,
+    /// The crontab's env lines in effect for this entry (shared by the entries that see the
+    /// same lines).
+    pub env: std::sync::Arc<BTreeMap<String, String>>,
     /// `CRON_TZ`/`TZ` in effect; empty = host local.
     pub timezone: String,
     /// `# tick:` annotations for this entry.

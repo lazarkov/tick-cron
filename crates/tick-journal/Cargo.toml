@@ -10,7 +10,7 @@ license.workspace = true
 tick-api.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 nix = { version = "0.30", features = ["fs", "user"] }
 
 [dev-dependencies]

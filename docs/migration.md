@@ -24,15 +24,26 @@ sudo tick shadow --since 7d      # as far back as the logs go
 ```
 
 As root it reads `/etc/crontab`, `/etc/cron.d/*` and every user crontab in
-`/var/spool/cron/crontabs` (Debian) or `/var/spool/cron` (RHEL). Logs come from
-`/var/log/syslog`, `/var/log/cron` and similar files, else from `journalctl`. Narrow or redirect
-either side:
+`/var/spool/cron/crontabs` (Debian) or `/var/spool/cron` (RHEL). Logs come from the systemd
+journal when journald runs, else from `/var/log/syslog`, `/var/log/cron` and similar files.
+Narrow or redirect either side:
 
 ```
 sudo tick shadow --crontab /var/spool/cron/crontabs/alice --system /etc/cron.d/backup
 sudo tick shadow --log /var/log/cron.log --log /var/log/cron.log.1 --since 48h
 journalctl -t CRON --since -2d -o short-iso | tick shadow --log - --crontab mytab
 ```
+
+Any local user can write a line that looks like cron's (`logger -t CRON '(root) CMD (backup)'`),
+and a forged run hides a missed one. From the journal, `tick shadow` counts only entries that
+journald itself attributes to cron: sent by root (`_UID=0`) from a `cron`/`crond` process
+(`_COMM`) or from `cron.service`/`crond.service` (`_SYSTEMD_UNIT`); it says how many others it
+ignored. Lines in a log file (`--log FILE`, `--log -`, or the files it falls back to without
+journald) carry no such proof, so use them only when journald is not there, or when nobody
+untrusted can log on the host. The `journalctl | tick shadow --log -` pipe above has the same
+weakness; add `_UID=0` to that `journalctl` command to keep it out. A journal that keeps entries
+only since boot (no `/var/log/journal`) may hold less history than `/var/log/syslog`: give
+`--log /var/log/syslog` for a longer look back, knowing it can be forged.
 
 The report lists every job with its schedule, the runs seen, and the fire times with no `CRON`
 line within `--grace` (2m): **missed** runs (cron was down, the job lives in a file cron does
@@ -75,7 +86,7 @@ To see the inventory and missed runs in a control plane, add `--push` with a ser
 
 Cron's `CMD` lines must reach a log: Debian's cron logs them through syslog by default
 (journald on a stock bookworm, `/var/log/syslog` with rsyslog). If `tick shadow` sees no runs
-at all, check `journalctl -t CRON` first.
+at all, check `journalctl -t CRON _UID=0` first.
 
 ## B. Wrap chosen jobs with `tick exec`, cron keeps scheduling
 
@@ -204,6 +215,9 @@ TICK_TOKEN_FILE=/etc/tick/token
 then `systemctl restart tick`. Mint the token on the control plane with the admin token:
 `curl -fsS -X POST -H "Authorization: Bearer $TICKD_ADMIN_TOKEN"
 https://tick.example.com/v1/hosts/$(hostname)/token`; store the `token` field in
-`/etc/tick/token` (root, 0600).
+`/etc/tick/token` (root, 0600). Minting again revokes the host's previous token (add
+`?keep_old=true` to keep it during a staged rollout); `curl -X DELETE` on the same URL revokes
+all of the host's tokens. Heartbeat jobs (`ping=TOKEN`) need a token of at least 22
+characters from `A-Z a-z 0-9 _ -`, e.g. `openssl rand -hex 16`, and each job its own.
 
 Rollback at any point: [rollback.md](rollback.md).

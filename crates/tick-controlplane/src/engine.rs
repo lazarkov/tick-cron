@@ -140,10 +140,16 @@ impl Engine {
                 return Err(EngineError::Cancelled);
             }
             if let Err(e) = self.check_missed(rec, now).await {
-                errs.push(format!("job {}: missed: {e}", rec.spec.id));
+                errs.push(format!(
+                    "job {}: missed: {e}",
+                    crate::log_safe(&rec.spec.id)
+                ));
             }
             if let Err(e) = self.check_too_long(rec, now).await {
-                errs.push(format!("job {}: too_long: {e}", rec.spec.id));
+                errs.push(format!(
+                    "job {}: too_long: {e}",
+                    crate::log_safe(&rec.spec.id)
+                ));
             }
         }
         if errs.is_empty() {
@@ -194,7 +200,7 @@ impl Engine {
             return;
         }
         bad.insert(j.id.clone(), j.schedule.clone());
-        tracing::warn!(job = %j.id, schedule = %j.schedule, tz = %j.timezone, err = %err,
+        tracing::warn!(job = %crate::log_safe(&j.id), schedule = %crate::log_safe(&j.schedule), tz = %crate::log_safe(&j.timezone), err = %err,
             "cannot compute next fire time; missed-run detection disabled for job");
     }
 
@@ -308,7 +314,7 @@ impl Engine {
         if existed {
             return Ok(());
         }
-        tracing::info!(job = %j.id, kind = crate::kind_str(kind), msg = %alert.message, "alert opened");
+        tracing::info!(job = %crate::log_safe(&j.id), kind = crate::kind_str(kind), msg = %crate::log_safe(&alert.message), "alert opened");
         self.notify(Notification {
             event: Event::Opened,
             alert,
@@ -340,7 +346,7 @@ impl Engine {
         }
         for mut a in hit {
             a.resolved = Some(at);
-            tracing::info!(job = %j.id, kind = crate::kind_str(a.kind), "alert resolved");
+            tracing::info!(job = %crate::log_safe(&j.id), kind = crate::kind_str(a.kind), "alert resolved");
             self.notify(Notification {
                 event: Event::Resolved,
                 alert: a,
@@ -353,7 +359,7 @@ impl Engine {
 
     async fn notify(&self, n: Notification) {
         if let Err(e) = self.notifier.notify(&n).await {
-            tracing::error!(job = %n.job.id, kind = crate::kind_str(n.alert.kind), event = ?n.event, err = %e,
+            tracing::error!(job = %crate::log_safe(&n.job.id), kind = crate::kind_str(n.alert.kind), event = ?n.event, err = %e,
                 "alert notification failed");
         }
     }

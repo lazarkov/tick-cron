@@ -14,6 +14,7 @@
 
 pub mod accounts;
 mod alloc;
+pub mod cgroup;
 pub mod context;
 mod env;
 pub mod helper;
@@ -528,6 +529,15 @@ impl Local {
         if !pam && let Err(e) = proc::set_exec_context(&mut cmd, &sel) {
             return self.fail_attempt(r, e);
         }
+        // Another user's run: a cgroup of its own (a timeout kills all of it, `setsid` or not)
+        // and that user's process cap. Registered before the user switch, which it needs root for.
+        let cgroup = match &cred {
+            Some(c) => match cgroup::prepare(&mut cmd, c.uid) {
+                Ok(slot) => slot,
+                Err(e) => return self.fail_attempt(r, e),
+            },
+            None => None,
+        };
         match &cred {
             // With PAM the wrapper switches users itself, after opening the session as root.
             Some(_) if pam => {}
@@ -580,6 +590,7 @@ impl Local {
                 timeout: (!s.timeout.is_zero()).then(|| Instant::now() + s.timeout),
                 wait_delay,
                 kill_grace,
+                cgroup,
             },
         );
         r.finished = Some(self.now());

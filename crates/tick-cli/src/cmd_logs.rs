@@ -82,6 +82,27 @@ pub fn cmd_logs(app: &App, args: &[String]) -> i32 {
     0
 }
 
+/// `s` safe to print on a terminal: control characters (escape sequences, carriage returns,
+/// backspaces, newlines in a one-line field) are shown escaped, as `\x1b` or `\u{9b}`. Job
+/// names, reasons and output come from the jobs' owners and are read by root.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(|c| c.is_control() && c != '\t') {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\t' => out.push(c),
+            c if (c as u32) < 0x80 && c.is_control() => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.into()
+}
+
 /// One run as `tick logs` prints it.
 pub fn format_run(r: &Run, output: bool) -> String {
     let dur = match r.finished {
@@ -99,17 +120,21 @@ pub fn format_run(r: &Run, output: bool) -> String {
     let mut s = format!(
         "{}  {:<24} {:<10} exit {:<4} {:>8}{att}\n",
         local_time(r.started, "%Y-%m-%d %H:%M:%S"),
-        r.job_id,
+        printable(&r.job_id),
         status_str(r.status),
         r.exit_code,
         dur
     );
     if !r.reason.is_empty() {
-        s.push_str(&format!("    {}\n", r.reason));
+        s.push_str(&format!("    {}\n", printable(&r.reason)));
     }
     for a in &r.assertions {
         let mark = if a.ok { "ok  " } else { "FAIL" };
-        s.push_str(&format!("    {mark} {}: {}\n", a.key, a.detail));
+        s.push_str(&format!(
+            "    {mark} {}: {}\n",
+            printable(&a.key),
+            printable(&a.detail)
+        ));
     }
     if output {
         for (name, text) in [("stdout", &r.stdout_tail), ("stderr", &r.stderr_tail)] {
@@ -118,7 +143,7 @@ pub fn format_run(r: &Run, output: bool) -> String {
             }
             s.push_str(&format!("    --- {name}\n"));
             for line in text.trim_end_matches('\n').split('\n') {
-                s.push_str(&format!("    {line}\n"));
+                s.push_str(&format!("    {}\n", printable(line)));
             }
         }
     }

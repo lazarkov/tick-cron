@@ -194,3 +194,37 @@ pub fn die_by_signal(sig: i32) -> ! {
     }
     std::process::exit(128 + sig)
 }
+
+/// Makes `cmd`'s child move itself into the cgroup whose `cgroup.procs` is open as `procs`
+/// ("0" names the writer), so it and everything it starts are in that cgroup from exec on.
+/// Register it before [`drop_privileges`]: the move needs root.
+#[cfg(target_os = "linux")]
+pub fn join_cgroup(cmd: &mut Command, procs: std::os::fd::RawFd) {
+    use nix::libc;
+    // SAFETY: write is async-signal-safe; `procs` is kept open by the caller (the run's
+    // `cgroup::Slot`) until the job ends, so it is valid in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::write(procs, b"0".as_ptr().cast(), 1) != 1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Lowers `cmd`'s child's `RLIMIT_NPROC` (the number of processes its user may have) to at
+/// most `max`; never raises it. Register it before [`drop_privileges`]: the limit is then
+/// counted against the user it switches to.
+#[cfg(target_os = "linux")]
+pub fn limit_processes(cmd: &mut Command, max: u64) {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    // SAFETY: getrlimit and setrlimit are async-signal-safe raw syscalls.
+    unsafe {
+        cmd.pre_exec(move || {
+            let (soft, hard) = getrlimit(Resource::RLIMIT_NPROC)?;
+            setrlimit(Resource::RLIMIT_NPROC, soft.min(max), hard.min(max))?;
+            Ok(())
+        });
+    }
+}

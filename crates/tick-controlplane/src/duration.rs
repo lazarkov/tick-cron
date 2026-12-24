@@ -71,7 +71,8 @@ pub fn parse_go_duration(orig: &str) -> Result<SignedDuration, DurationError> {
         if s.starts_with('.') {
             s = &s[1..];
             for &c in s.as_bytes().iter().take_while(|c| c.is_ascii_digit()) {
-                if scale < 10u128.pow(30) {
+                // 19 digits: frac · unit (an hour is 3.6e12 ns) must stay within u128.
+                if scale < 10u128.pow(19) {
                     frac = frac * 10 + u128::from(c - b'0');
                     scale *= 10;
                 }
@@ -260,6 +261,17 @@ mod tests {
 
     fn d(s: i64) -> SignedDuration {
         SignedDuration::from_secs(s)
+    }
+
+    /// Long fractions neither overflow (a panic in debug builds) nor wrap to a wrong value
+    /// (0.999…h read as 0.15 s): fuzzer cases.
+    #[test]
+    fn long_fractions_do_not_overflow() {
+        let h = parse_go_duration("0.999999999999999999999999999999h").unwrap();
+        assert!((h.as_secs_f64() - 3600.0).abs() < 0.001, "{h:?}");
+        let s = parse_go_duration("0.999999999999999999999999999999s").unwrap();
+        assert!((s.as_secs_f64() - 1.0).abs() < 1e-6, "{s:?}");
+        let _ = parse_go_duration("22.99999999999999999999999999999999999999999993303s0s");
     }
 
     // Port of TestParseDuration.

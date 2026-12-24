@@ -608,6 +608,94 @@ fn removal_needs_the_right_owner() {
     );
 }
 
+#[test]
+fn spool_temp_is_written_complete_and_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join(".tick-crontab.alice.1.0.ff");
+    write_spool_temp(dir.path(), &tmp, b"* * * * * true\n", None).unwrap();
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"* * * * * true\n");
+    let m = std::fs::symlink_metadata(&tmp).unwrap();
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    // The name is new: an existing file (or a planted link) there is an error.
+    assert!(write_spool_temp(dir.path(), &tmp, b"x", None).is_err());
+    let link = dir.path().join(".tick-crontab.alice.2.0.ff");
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
+    assert!(write_spool_temp(dir.path(), &link, b"x", None).is_err());
+    assert!(!dir.path().join("elsewhere").exists());
+}
+
+#[test]
+fn install_leaves_no_temp_file() {
+    let e = Env::user();
+    assert_eq!(e.run(&[&e.file("g", GOOD)]), 0, "{}", e.err());
+    assert_eq!(e.spool_names(), [ME]);
+}
+
+#[test]
+fn stale_age_spares_a_running_install_only() {
+    // Five minutes: far longer than an install holds its spool temp, far shorter than the hour
+    // a killed crontab's file used to sit in the spool.
+    assert_eq!(STALE_TEMP_AGE, std::time::Duration::from_secs(300));
+    let dir = tempfile::tempdir().unwrap();
+    aged(&dir.path().join(".tick-crontab.alice.1.0.ff"), 600);
+    aged(&dir.path().join(".tick-crontab.alice.2.0.ff"), 30);
+    let now = std::time::SystemTime::now();
+    let r = remove_stale_temps(dir.path(), Some(ME), None, now, STALE_TEMP_AGE);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(dir.path().join(".tick-crontab.alice.2.0.ff").exists());
+}
+
+/// What a `crontab` killed while writing leaves: on Linux the file has no name until it is
+/// complete, so nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn unnamed_temp_has_no_name_until_linked() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let names = || {
+        let mut v: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    let body = vec![b'#'; 1 << 20];
+    let f = unnamed_temp(dir.path(), &body, None)
+        .unwrap()
+        .expect("O_TMPFILE on the test filesystem");
+    assert!(names().is_empty(), "{:?}", names());
+    drop(f); // killed before the link
+    assert!(names().is_empty(), "{:?}", names());
+
+    let f = unnamed_temp(dir.path(), &body, None).unwrap().unwrap();
+    let tmp = dir.path().join(".tick-crontab.alice.1.0.ff");
+    link_unnamed(&f, &tmp).unwrap();
+    drop(f);
+    assert_eq!(names(), [".tick-crontab.alice.1.0.ff"]);
+    assert_eq!(std::fs::read(&tmp).unwrap(), body);
+    let m = std::fs::symlink_metadata(&tmp).unwrap();
+    assert_eq!((m.permissions().mode() & 0o777, m.nlink()), (0o600, 1));
+    // The link never replaces a file.
+    let f = unnamed_temp(dir.path(), b"y", None).unwrap().unwrap();
+    assert!(link_unnamed(&f, &tmp).is_err());
+    assert_eq!(std::fs::read(&tmp).unwrap(), body);
+}
+
+/// Without O_TMPFILE (here: a directory that is not one), the named fallback is used and
+/// reports the real error.
+#[cfg(target_os = "linux")]
+#[test]
+fn unnamed_temp_falls_back_when_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plain");
+    std::fs::write(&file, "").unwrap();
+    assert!(unnamed_temp(&file, b"x", None).unwrap().is_none());
+    let tmp = dir.path().join(".tick-crontab.alice.1.0.ff");
+    write_spool_temp(&file, &tmp, b"x", None).unwrap();
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"x");
+}
+
 // ---- signals while the editor runs ----
 
 #[test]

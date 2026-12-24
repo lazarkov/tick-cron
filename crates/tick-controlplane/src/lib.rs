@@ -69,6 +69,37 @@ pub fn new_token(prefix: &str) -> String {
     format!("{prefix}{}", hex(&b))
 }
 
+/// `s` made safe for one log line or audit message: control characters (newline, CR, ESC,
+/// DEL, C1 ...), Unicode line separators and bidirectional overrides are written as escapes
+/// (`\n`, `\x1b`, `\u{202e}`), so text from agents (job names, annotations, IDs) can neither
+/// start a forged log line nor carry terminal escape sequences.
+pub fn log_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    fn bad(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+            )
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+    }
+    if !s.chars().any(bad) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x80 && bad(c) => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if bad(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -137,6 +168,14 @@ mod tests {
             assert_eq!(serde_json::to_value(k).unwrap(), kind_str(k));
         }
         assert_eq!(fixed_clock(Timestamp::UNIX_EPOCH)(), Timestamp::UNIX_EPOCH);
+        assert!(matches!(
+            log_safe("job web1:backup"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            log_safe("x\nFORGED level=INFO\r\x1b[31mred\x7f\u{85}\u{202e}\\n\t"),
+            "x\\nFORGED level=INFO\\r\\x1b[31mred\\x7f\\u{85}\\u{202e}\\n\\t"
+        );
         assert!(system_clock()() > Timestamp::UNIX_EPOCH);
     }
 }

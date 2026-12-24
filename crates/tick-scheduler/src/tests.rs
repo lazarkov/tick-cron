@@ -959,3 +959,83 @@ fn landing_wakes_early_and_fires_every_due_job_once() {
     );
     assert_eq!(records.lock().unwrap().len(), 6);
 }
+
+/// Runs until the context ends, counting how many are in progress at once.
+#[derive(Default)]
+struct HoldExec {
+    running: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl Executor for HoldExec {
+    fn run(&self, ctx: &Context, s: &Spec, _: Timestamp) -> Run {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.running.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(n, SeqCst);
+        let _ = ctx.done().recv();
+        self.running.fetch_sub(1, SeqCst);
+        let mut r = tick_executor::blank_run(&s.job_id, "");
+        r.status = RunStatus::Failed;
+        r
+    }
+}
+
+/// One user's crontab cannot hold more than `max_per_user` runs at once (the rest are
+/// recorded as skipped, with one log line); root and other users are not limited by it.
+#[test]
+fn one_user_cannot_take_every_run_slot() {
+    let mut jobs = Vec::new();
+    for i in 0..6 {
+        let mut j = job(&format!("mallory-{i}"), None, true);
+        j.spec.user = "mallory".into();
+        jobs.push(j);
+    }
+    for (id, user) in [("alice-1", "alice"), ("root-1", "root"), ("root-2", "root")] {
+        let mut j = job(id, None, true);
+        j.spec.user = user.into();
+        jobs.push(j);
+    }
+    let ex = Arc::new(HoldExec::default());
+    let got = Arc::new(Mutex::new(Vec::<Run>::new()));
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (g, l) = (got.clone(), logs.clone());
+    let mut s = Scheduler::new(jobs, ex.clone());
+    s.clock = Some(FakeClock::new(base()));
+    s.max_per_user = 2;
+    s.record = Some(Arc::new(move |r| g.lock().unwrap().push(r)));
+    s.logf = Some(Arc::new(move |m: &str| {
+        l.lock().unwrap().push(m.to_string())
+    }));
+    let s = Arc::new(s);
+    let ctx = Context::new();
+    let handle = {
+        let (s, ctx) = (s.clone(), ctx.clone());
+        thread::spawn(move || s.run(&ctx))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ex.running.load(std::sync::atomic::Ordering::SeqCst) < 5 {
+        assert!(Instant::now() < deadline, "jobs did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    ctx.cancel();
+    handle.join().unwrap();
+    // 2 of mallory's, alice's and both of root's.
+    assert_eq!(ex.peak.load(std::sync::atomic::Ordering::SeqCst), 5);
+    let got = got.lock().unwrap();
+    let skipped: Vec<_> = got
+        .iter()
+        .filter(|r| r.status == RunStatus::Skipped)
+        .collect();
+    assert_eq!(skipped.len(), 4, "{got:?}");
+    assert!(skipped.iter().all(|r| {
+        r.job_id.starts_with("mallory-")
+            && r.reason
+                .contains("user mallory already has 2 runs in progress")
+    }));
+    let logs = logs.lock().unwrap();
+    assert_eq!(
+        logs.iter().filter(|m| m.contains("(the limit)")).count(),
+        1,
+        "{logs:?}"
+    );
+}

@@ -416,6 +416,12 @@ impl Store for FailingStore {
         audit_log(h: &str, l: usize) -> crate::store::StoreResult<Vec<tick_api::AuditEntry>>;
         put_host_token(h: &str, t: &str, at: Timestamp) -> crate::store::StoreResult<()>;
         host_by_token_hash(t: &str) -> crate::store::StoreResult<Option<String>>;
+        revoke_host_tokens(h: &str) -> crate::store::StoreResult<usize>;
+        trim_runs(j: &str, k: usize) -> crate::store::StoreResult<usize>;
+        delete_runs_before(b: Timestamp) -> crate::store::StoreResult<usize>;
+        unregistered_run_jobs(h: &str) -> crate::store::StoreResult<usize>;
+        host_run_count(h: &str) -> crate::store::StoreResult<usize>;
+        trim_host_runs(h: &str, keep: usize) -> crate::store::StoreResult<usize>;
     }
 }
 
@@ -490,6 +496,12 @@ async fn evaluate_joins_per_job_errors() {
             audit_log(h: &str, l: usize) -> crate::store::StoreResult<Vec<tick_api::AuditEntry>>;
             put_host_token(h: &str, t: &str, at: Timestamp) -> crate::store::StoreResult<()>;
             host_by_token_hash(t: &str) -> crate::store::StoreResult<Option<String>>;
+            revoke_host_tokens(h: &str) -> crate::store::StoreResult<usize>;
+            trim_runs(j: &str, k: usize) -> crate::store::StoreResult<usize>;
+            delete_runs_before(b: Timestamp) -> crate::store::StoreResult<usize>;
+            unregistered_run_jobs(h: &str) -> crate::store::StoreResult<usize>;
+            host_run_count(h: &str) -> crate::store::StoreResult<usize>;
+            trim_host_runs(h: &str, keep: usize) -> crate::store::StoreResult<usize>;
         }
     }
     let s = RecordsOnly(MemStore::default());

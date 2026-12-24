@@ -91,7 +91,7 @@ pub fn parse_options(annotations: &BTreeMap<String, String>) -> (Options, Vec<St
         }
     }
     o.expect = tick_assert::extract(annotations);
-    warns.extend(tick_assert::validate(&o.expect));
+    warns.extend(tick_assert::validate_quick(&o.expect));
     (o, warns)
 }
 

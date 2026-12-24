@@ -21,6 +21,13 @@ pub fn set_process_group(cmd: &mut Command) {
     crate::privdrop::new_session(cmd);
 }
 
+/// Whether the child `pid` (of this process, not yet reaped) has exited, without reaping it,
+/// so its process group can still be signaled safely; `None` when that cannot be told without
+/// reaping (the caller then uses `try_wait`).
+pub fn exited_unreaped(pid: u32) -> Option<bool> {
+    crate::supervise::exited(pid)
+}
+
 /// Signals the job's whole process group (`pid` is the group leader), so grandchildren die
 /// with the shell. Errors (group already gone) are ignored.
 pub fn signal_group(pid: Option<u32>, kill: bool) {

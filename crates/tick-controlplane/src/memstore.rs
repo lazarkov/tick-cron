@@ -1,8 +1,8 @@
 //! In-memory [`Store`] for tests and ephemeral use.
 use crate::duration::go_quote;
 use crate::store::{
-    JobDiff, JobRecord, Store, StoreError, StoreResult, diff_jobs, legacy_triple, schedule_changed,
-    validate_run,
+    JobDiff, JobRecord, Store, StoreError, StoreResult, check_ping_tokens, check_run_owner,
+    diff_jobs, legacy_triple, schedule_changed, validate_run,
 };
 use crate::{Clock, system_clock};
 use jiff::{SignedDuration, Timestamp};
@@ -98,6 +98,12 @@ impl Store for MemStore {
                 )));
             }
         }
+        check_ping_tokens(jobs, |tok| {
+            Ok(inner.jobs.values().any(|r| {
+                r.spec.host != host
+                    && r.spec.annotations.get("ping").map(String::as_str) == Some(tok)
+            }))
+        })?;
         let d = diff_jobs(&old, jobs);
         for j in &d.removed {
             inner.jobs.remove(&j.id);
@@ -141,19 +147,25 @@ impl Store for MemStore {
         if token.is_empty() {
             return Ok(None);
         }
-        Ok(self
-            .lock()
+        let inner = self.lock();
+        let mut found = inner
             .jobs
             .values()
-            .find(|r| r.spec.annotations.get("ping").map(String::as_str) == Some(token))
-            .map(|r| r.spec.clone()))
+            .filter(|r| r.spec.annotations.get("ping").map(String::as_str) == Some(token));
+        match (found.next(), found.next()) {
+            (Some(_), Some(_)) => Err(ambiguous_ping()),
+            (one, _) => Ok(one.map(|r| r.spec.clone())),
+        }
     }
 
     fn put_run(&self, run: &Run) -> StoreResult<()> {
         validate_run(run, "controlplane")?;
         let mut inner = self.lock();
         let merged = match inner.runs.get(&run.id) {
-            Some(ex) => crate::store::merge_run(ex, run),
+            Some(ex) => {
+                check_run_owner(ex, run)?;
+                crate::store::merge_run(ex, run)
+            }
             None => run.clone(),
         };
         inner.runs.insert(run.id.clone(), merged);
@@ -285,9 +297,112 @@ impl Store for MemStore {
         Ok(self.lock().tokens.get(token_hash).cloned())
     }
 
+    fn revoke_host_tokens(&self, host: &str) -> StoreResult<usize> {
+        let mut inner = self.lock();
+        let before = inner.tokens.len();
+        inner.tokens.retain(|_, h| h != host);
+        Ok(before - inner.tokens.len())
+    }
+
+    fn trim_runs(&self, job_id: &str, keep: usize) -> StoreResult<usize> {
+        let mut inner = self.lock();
+        let drop: Vec<String> = sorted_runs(&inner, job_id)
+            .into_iter()
+            .skip(keep)
+            .map(|r| r.id.clone())
+            .collect();
+        for id in &drop {
+            inner.runs.remove(id);
+        }
+        Ok(drop.len())
+    }
+
+    fn delete_runs_before(&self, before: Timestamp) -> StoreResult<usize> {
+        let mut inner = self.lock();
+        let mut newest: HashMap<&str, &Run> = HashMap::new();
+        for r in inner.runs.values() {
+            let e = newest.entry(r.job_id.as_str()).or_insert(r);
+            if (r.started, &r.id) > (e.started, &e.id) {
+                *e = r;
+            }
+        }
+        let drop: Vec<String> = inner
+            .runs
+            .values()
+            .filter(|r| {
+                r.started < before && newest.get(r.job_id.as_str()).map(|n| &n.id) != Some(&r.id)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        for id in &drop {
+            inner.runs.remove(id);
+        }
+        Ok(drop.len())
+    }
+
+    fn unregistered_run_jobs(&self, host: &str) -> StoreResult<usize> {
+        let inner = self.lock();
+        let prefix = format!("{host}:");
+        let ids: std::collections::HashSet<&str> = inner
+            .runs
+            .values()
+            .map(|r| r.job_id.as_str())
+            .filter(|id| id.starts_with(&prefix) && !inner.jobs.contains_key(*id))
+            .collect();
+        Ok(ids.len())
+    }
+
+    fn host_run_count(&self, host: &str) -> StoreResult<usize> {
+        let prefix = format!("{host}:");
+        let inner = self.lock();
+        Ok(inner
+            .runs
+            .values()
+            .filter(|r| r.job_id.starts_with(&prefix))
+            .count())
+    }
+
+    fn trim_host_runs(&self, host: &str, keep: usize) -> StoreResult<usize> {
+        let prefix = format!("{host}:");
+        let mut inner = self.lock();
+        let mine: Vec<&Run> = inner
+            .runs
+            .values()
+            .filter(|r| r.job_id.starts_with(&prefix))
+            .collect();
+        let Some(excess) = mine.len().checked_sub(keep).filter(|n| *n > 0) else {
+            return Ok(0);
+        };
+        let mut newest: HashMap<&str, &Run> = HashMap::new();
+        for r in &mine {
+            let e = newest.entry(r.job_id.as_str()).or_insert(r);
+            if (r.started, &r.id) > (e.started, &e.id) {
+                *e = r;
+            }
+        }
+        let mut old: Vec<&Run> = mine
+            .iter()
+            .copied()
+            .filter(|r| newest.get(r.job_id.as_str()).map(|n| &n.id) != Some(&r.id))
+            .collect();
+        old.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
+        let drop: Vec<String> = old.into_iter().take(excess).map(|r| r.id.clone()).collect();
+        for id in &drop {
+            inner.runs.remove(id);
+        }
+        Ok(drop.len())
+    }
+
     fn close(&self) -> StoreResult<()> {
         Ok(())
     }
+}
+
+/// Several jobs share a ping token (stored before tokens had to be unique).
+pub(crate) fn ambiguous_ping() -> StoreError {
+    StoreError::Duplicate(
+        "ping token is shared by several jobs; give each job its own token and push the inventory again".into(),
+    )
 }
 
 #[cfg(test)]

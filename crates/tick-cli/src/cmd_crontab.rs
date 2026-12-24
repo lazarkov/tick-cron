@@ -70,8 +70,10 @@
 //!
 //! # Stale temporary files
 //!
-//! A `crontab` killed between creating its install temp file (`.tick-crontab.<user>.<id>`) and
-//! the rename leaves that file behind. [`remove_stale_temps`] deletes such files once they are
+//! On Linux the install temp file (`.tick-crontab.<user>.<id>`) is written without a name
+//! (`O_TMPFILE`) and named only right before the rename (see [`write_spool_temp`]), so a killed
+//! `crontab` leaves nothing. Elsewhere, or on a filesystem without `O_TMPFILE`, a `crontab`
+//! killed between creating the file and the rename leaves it behind. [`remove_stale_temps`] deletes such files once they are
 //! older than [`STALE_TEMP_AGE`]: `tick run` as root on every spool scan, and `crontab` itself
 //! before it installs (only the target user's files; a non-root user usually cannot list
 //! Debian's 1730 spool, so there it is the daemon that cleans up).
@@ -628,8 +630,10 @@ pub fn strip_header(text: &str) -> String {
 
 /// The name prefix of the install temp files in the spool: `.tick-crontab.<user>.<id>`.
 pub const TEMP_PREFIX: &str = ".tick-crontab.";
-/// Install temp files older than this are leftovers of a killed `crontab`.
-pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Install temp files older than this are leftovers of a killed `crontab`. A `crontab` holds
+/// its spool temp only from writing it to the rename (the editor's copy is in `$TMPDIR`), so a
+/// few minutes is far longer than any install takes.
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The user an install temp file belongs to, if `name` is exactly such a name:
 /// `.tick-crontab.<user>.<pid>.<seq>.<hex>`, as [`Target::install`] makes them.
@@ -689,6 +693,83 @@ pub fn remove_stale_temps(
         });
     }
     out
+}
+
+/// Writes `body` to the new file `tmp` in the spool directory `dir` (mode 0600; with `owner`,
+/// given to that uid and gid) and syncs it, for the caller to rename into place at once.
+///
+/// On Linux the file is first made without a name (`O_TMPFILE` in `dir`) and gets the name
+/// `tmp` (`linkat` through `/proc/self/fd`) only once it is complete: a `crontab` killed while
+/// writing (up to [`MAX_CRONTAB`] bytes and an fsync: the slow part) leaves nothing in the
+/// spool. Where that does not work (other systems, a filesystem without `O_TMPFILE`, no
+/// `/proc`), `tmp` is created and written directly; a kill then leaves it for
+/// [`remove_stale_temps`].
+pub fn write_spool_temp(
+    dir: &Path,
+    tmp: &Path,
+    body: &[u8],
+    owner: Option<(u32, Option<u32>)>,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(f) = unnamed_temp(dir, body, owner)? {
+        if link_unnamed(&f, tmp).is_ok() {
+            return Ok(());
+        }
+        // Dropping the unlinked file frees it; write a named one instead.
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(tmp)?;
+    fill_temp(&mut f, body, owner)
+}
+
+fn fill_temp(f: &mut File, body: &[u8], owner: Option<(u32, Option<u32>)>) -> std::io::Result<()> {
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(&*f, Some(uid), gid)?;
+    }
+    f.write_all(body)?;
+    f.sync_all()
+}
+
+/// A complete, synced file in `dir` with no name, or `None` when `dir` cannot have one
+/// (`O_TMPFILE` unsupported there, or any other open error: the named fallback reports it).
+#[cfg(target_os = "linux")]
+pub fn unnamed_temp(
+    dir: &Path,
+    body: &[u8],
+    owner: Option<(u32, Option<u32>)>,
+) -> std::io::Result<Option<File>> {
+    let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_TMPFILE.bits())
+        .open(dir)
+    else {
+        return Ok(None);
+    };
+    fill_temp(&mut f, body, owner)?;
+    Ok(Some(f))
+}
+
+/// Gives the unnamed file `f` the name `path`. `linkat(fd, "", AT_EMPTY_PATH)` would need
+/// CAP_DAC_READ_SEARCH; following the `/proc/self/fd` link works for any process.
+#[cfg(target_os = "linux")]
+pub fn link_unnamed(f: &File, path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let src = format!("/proc/self/fd/{}", f.as_raw_fd());
+    nix::unistd::linkat(
+        nix::fcntl::AT_FDCWD,
+        src.as_str(),
+        nix::fcntl::AT_FDCWD,
+        path,
+        nix::fcntl::AtFlags::AT_SYMLINK_FOLLOW,
+    )
+    .map_err(std::io::Error::from)
 }
 
 /// Writes the cluster host file (`-n`): `name` and a newline, replaced atomically.
@@ -815,22 +896,13 @@ impl Target<'_> {
         let dir = self.host.spool.clone();
         let tmp = dir.join(format!("{TEMP_PREFIX}{}.{}", self.user, unique()));
         let dest = self.path();
-        let (uid, gid) = (self.uid, self.host.crontab_gid);
+        // Root installing: the file belongs to its user (cron checks the owner).
+        let owner = geteuid()
+            .is_root()
+            .then_some((self.uid, self.host.crontab_gid));
         self.host.privs.with_privilege(|| {
             let write = || -> std::io::Result<()> {
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                    .open(&tmp)?;
-                if geteuid().is_root() {
-                    // Root installing: the file belongs to its user (cron checks the owner).
-                    std::os::unix::fs::fchown(&f, Some(uid), gid)?;
-                }
-                f.write_all(body.as_bytes())?;
-                f.sync_all()?;
-                drop(f);
+                write_spool_temp(&dir, &tmp, body.as_bytes(), owner)?;
                 std::fs::rename(&tmp, &dest)?;
                 // The spool is 1730, so only root can open it to fsync; best effort.
                 if let Ok(d) = File::open(&dir) {

@@ -253,7 +253,7 @@ fn render(items: &[Item], crlf_free_eol: &[&str]) -> (String, Vec<tick_crontab::
                     user: j.user.to_string(),
                     command: j.cmd.clone(),
                     stdin: j.stdin.as_ref().map(|l| l.join("\n")).unwrap_or_default(),
-                    env: env.clone(),
+                    env: env.clone().into(),
                     timezone: tz.clone(),
                     annotations: pending.take(),
                 });

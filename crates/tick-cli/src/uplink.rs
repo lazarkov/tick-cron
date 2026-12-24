@@ -126,7 +126,7 @@ pub fn uplink_config(fs: &FlagSet, journal_path: &Path) -> Result<Option<UplinkC
     }
     if !plaintext_ok(&server) {
         return Err(format!(
-            "--server {server}: plain http:// would send the host token unencrypted; use https:// (http:// is allowed only to localhost)"
+            "--server {server}: plain http:// would send the host token unencrypted; use https:// (http:// is allowed only to this machine, spelled http://localhost or http://127.0.0.1)"
         ));
     }
     let mut tok = fs.get_str("token").trim().to_string();
@@ -167,10 +167,24 @@ pub fn uplink_config(fs: &FlagSet, journal_path: &Path) -> Result<Option<UplinkC
     }))
 }
 
-/// Whether `url` is safe for a bearer token: https, or http to this machine only.
+/// Whether `url` is safe for a bearer token: https, or http to this machine only. An
+/// allow-list on the spelling, stricter than the client's URL parser (which accepts
+/// `HTTP://`, `http:host`, backslashes, embedded tabs): anything else is refused. The helper
+/// checks the parsed URL again before it sends anything.
 pub fn plaintext_ok(url: &str) -> bool {
-    let Some(rest) = url.trim().strip_prefix("http://") else {
-        return true; // https:// (or a URL the client rejects anyway)
+    let url = url.trim();
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
@@ -179,7 +193,7 @@ pub fn plaintext_ok(url: &str) -> bool {
     } else {
         host.split(':').next().unwrap_or("")
     };
-    name.eq_ignore_ascii_case("localhost")
+    name == "localhost"
         || name
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())

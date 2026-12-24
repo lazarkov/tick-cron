@@ -1794,3 +1794,59 @@ fn shadow_records_are_not_run_history() {
     store.put(&missed).unwrap();
     assert_eq!(crate::jobs::last_scheduled(store)("j"), Some(at(1000)));
 }
+
+/// A job's output, name and reason cannot drive root's terminal: escape sequences, carriage
+/// returns and backspaces print escaped.
+#[test]
+fn logs_and_status_escape_terminal_control_characters() {
+    use crate::cmd_logs::{format_run, printable};
+    assert_eq!(printable("plain\ttext"), "plain\ttext");
+    assert_eq!(
+        printable("\x1b[31mFORGED\x1b[0m"),
+        "\\x1b[31mFORGED\\x1b[0m"
+    );
+    assert_eq!(printable("ok\r\x08done\n"), "ok\\x0d\\x08done\\x0a");
+    assert_eq!(printable("\u{9b}2J"), "\\u{9b}2J");
+    let mut r = tick_executor::blank_run("job\x1b]0;pwned\x07", "h");
+    r.reason = "exit status 1: \x1b[2Ksucceeded".into();
+    r.stdout_tail = "line one\n\x1b[1Aline two\r\n".into();
+    let out = format_run(&r, true);
+    assert!(
+        !out.contains('\x1b') && !out.contains('\r') && !out.contains('\x07'),
+        "{out:?}"
+    );
+    assert!(
+        out.contains("\\x1b[2Ksucceeded") && out.contains("\\x1b[1Aline two\\x0d"),
+        "{out}"
+    );
+}
+
+/// A user who reuses the name of a system job is the one renamed: the system job keeps its
+/// name (and so its history, lock and tickd identity), whichever file sorts first.
+#[test]
+fn a_user_cannot_rename_a_system_job_by_copying_its_name() {
+    let t = TestApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, system) = (dir.path().join("alice"), dir.path().join("backup"));
+    write(&alice, "# tick: name=nightly-db\n* * * * * true\n");
+    write(
+        &system,
+        "# tick: name=nightly-db lock=true\n0 2 * * * root backup\n",
+    );
+    for order in [[0, 1], [1, 0]] {
+        let srcs = [
+            Source::new(&p(&alice), Kind::User),
+            Source::new(&p(&system), Kind::System),
+        ];
+        let l = load_jobs(&t.app, &[srcs[order[0]].clone(), srcs[order[1]].clone()]);
+        let id_of = |cmd: &str| {
+            l.jobs
+                .iter()
+                .find(|j| j.entry.command == cmd)
+                .map(|j| j.id.clone())
+                .unwrap()
+        };
+        assert_eq!(id_of("backup"), "nightly-db", "{:?}", l.warnings);
+        assert_ne!(id_of("true"), "nightly-db", "{:?}", l.warnings);
+    }
+}

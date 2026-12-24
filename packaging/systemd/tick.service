@@ -43,6 +43,11 @@ StateDirectoryMode=0700
 # (Debian's cron.service uses KillMode=process and leaves jobs running orphaned; tick does not,
 # because an orphaned job's run would never be journaled and its overlap lock would be lost.)
 KillMode=mixed
+# tick manages its own cgroup subtree: it moves itself into tick-daemon/ and starts each run of
+# another user's job in user-<uid>/run-N/, so a timeout kills everything the run started (even
+# what left its process group with setsid) and pids.max caps each user's processes
+# (tick run --max-procs-per-user). Without delegation tick still runs, without that containment.
+Delegate=yes
 TimeoutStopSec=60s
 # Jobs expect the default SIGPIPE action (`yes | head` must end), as under cron.
 IgnoreSIGPIPE=no

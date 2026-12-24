@@ -211,6 +211,16 @@ impl std::fmt::Display for SendErr {
     }
 }
 
+/// Whether `u` names this machine: `localhost` or a loopback address, as parsed.
+fn is_loopback(u: &reqwest::Url) -> bool {
+    let Some(h) = u.host_str() else { return false };
+    h.eq_ignore_ascii_case("localhost")
+        || h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl Client {
     /// Validates `cfg`, applies defaults and prepares the spool directory.
     pub fn new(cfg: Config) -> Result<Client, Error> {
@@ -227,14 +237,27 @@ impl Client {
         match reqwest::Url::parse(&base) {
             Ok(u)
                 if matches!(u.scheme(), "http" | "https")
-                    && u.host_str().is_some_and(|h| !h.is_empty()) => {}
+                    && u.host_str().is_some_and(|h| !h.is_empty()) =>
+            {
+                // Decided on the URL as the client will use it, not on its spelling: the
+                // token must never cross the network unencrypted.
+                if u.scheme() == "http" && !is_loopback(&u) {
+                    return Err(Error::Config(format!(
+                        "refusing plain http to {:?}: the host token would travel unencrypted; \
+                         use https (http only to this machine)",
+                        u.host_str().unwrap_or("")
+                    )));
+                }
+            }
             _ => return Err(Error::Config(format!("invalid URL {:?}", cfg.url))),
         }
         let nz = |v: usize, d: usize| if v == 0 { d } else { v };
         let nzd = |v: Duration, d: Duration| if v.is_zero() { d } else { v };
         let http = match cfg.http_client {
             Some(c) => c,
+            // No redirects: one could move the token to another host or to plain http.
             None => reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .user_agent("tick-agent")
                 .build()

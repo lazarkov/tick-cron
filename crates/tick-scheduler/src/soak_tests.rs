@@ -549,12 +549,23 @@ fn segment(seed: u64, from: &str, days: i64, njobs: usize, forced: &[(&str, Jump
     for r in records.iter() {
         let sched = r.scheduled.expect("scheduled");
         if r.status == RunStatus::Skipped {
-            let count: usize = r
-                .reason
-                .strip_prefix("missed ")
+            let rest = r.reason.strip_prefix("missed ");
+            let at_least = rest.and_then(|s| s.strip_prefix("at least "));
+            let mut count: usize = at_least
+                .or(rest)
                 .and_then(|s| s.split(' ').next())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or_else(|| panic!("reason {:?}", r.reason));
+            // A truncated count ("at least N") matches the model's exact count if that is N
+            // or more.
+            if at_least.is_some()
+                && let Some(w) = want
+                    .skips
+                    .iter()
+                    .find(|w| *w.0 == *r.job_id && w.1 == sched && w.2 >= count)
+            {
+                count = w.2;
+            }
             skips.push((r.job_id.to_string(), sched, count));
         } else {
             runs.push((
@@ -631,10 +642,11 @@ fn soak_two_dst_seasons_with_jumps_and_reloads() {
     eprintln!("soak took {:?}", t.elapsed());
 }
 
-/// More than `MAX_COUNT` (100 000) missed fire times in one step: the catch-up run and the
-/// missed record must still name the latest missed fire time (lib.rs: "the job runs once,
-/// scheduled at the latest missed time"), and the job's last handled fire must be that time,
-/// so that a restart does not report the same downtime again.
+/// More missed fire times in one step than the planner counts: the record says "at least",
+/// names the latest fire that is too old to run on time, and the fires recent enough to run on
+/// time still run (the newest `DEFAULT_MAX_BURST`, as after any shorter gap), so a suspended
+/// weekend does not cost the run that is due now. A restart must not report the same downtime
+/// again: the last handled fire is the latest one.
 #[test]
 fn huge_gap_catch_up_names_the_latest_missed_fire() {
     let utc = Options::in_zone(TimeZone::UTC);
@@ -650,25 +662,23 @@ fn huge_gap_catch_up_names_the_latest_missed_fire() {
             start,
             &|_| None,
         );
-        // A suspended weekend: 48h of every-second fire times (172 800 > 100 000).
+        // A suspended weekend: 48h of every-second fire times.
         let now = go::add_nanos(start, 48 * HOUR);
         let (due, missed) = p.step(now);
         let latest = go::truncate(now, go::SECOND);
+        let burst = crate::planner::DEFAULT_MAX_BURST as i64;
         assert_eq!(missed.len(), 1);
         assert!(missed[0].truncated, "{:?}", missed[0]);
         assert_eq!(
-            missed[0].last, latest,
-            "missed record names the latest missed fire"
+            missed[0].last,
+            go::add_nanos(latest, -burst * go::SECOND),
+            "missed record names the latest fire too old to run"
         );
-        if catch_up {
-            assert_eq!(due.len(), 1);
-            assert_eq!(
-                due[0].scheduled, latest,
-                "catch-up runs at the latest missed fire"
-            );
-        } else {
-            assert!(due.is_empty());
-        }
+        let on_time: Vec<_> = due.iter().filter(|d| !d.catch_up).collect();
+        assert_eq!(on_time.len(), burst as usize, "{due:?}");
+        assert_eq!(on_time.last().map(|d| d.scheduled), Some(latest));
+        // The job runs on time anyway, so catch-up adds no extra run.
+        assert_eq!(due.iter().filter(|d| d.catch_up).count(), 0);
         assert_eq!(p.last_fired("s"), Some(latest));
         assert_eq!(p.next_fire("s"), every_second.next(now));
     }

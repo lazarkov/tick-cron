@@ -16,7 +16,14 @@ async fn new_validates() {
         Config::default(),
         cfg("ftp://x", "t"),
         cfg("http://", "t"),
-        cfg("http://x", ""),
+        cfg("http://127.0.0.1", ""),
+        // Plain http off this machine, however it is spelled.
+        cfg("http://tick.example.com", "t"),
+        cfg("HTTP://tick.example.com", "t"),
+        cfg("http:tick.example.com", "t"),
+        cfg("http:\\\\tick.example.com", "t"),
+        cfg("http://tick.example.com\\@127.0.0.1", "t"),
+        cfg("http://127.0.0.1.evil.com", "t"),
     ] {
         let dbg = format!("{c:?}");
         assert!(

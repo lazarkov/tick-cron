@@ -4,3 +4,4 @@
 !Cargo.lock
 !crates/
 crates/**/target/
+!packaging/docker/tick-entrypoint.sh

@@ -690,6 +690,15 @@ pub(crate) mod tests {
             "http://10.0.0.1:80",
             "http://localhost.evil.com",
             "http://127.0.0.1@evil.com",
+            // Spellings the URL parser reads as plain http to tick.example.com.
+            "HTTP://tick.example.com",
+            "Http://tick.example.com",
+            "http:tick.example.com",
+            "http:/tick.example.com",
+            "http:\\\\tick.example.com",
+            "http://tick.example.com\\@127.0.0.1",
+            "http://127.0.0.1\t.evil.com",
+            "ftp://127.0.0.1",
         ] {
             assert!(!plaintext_ok(bad), "{bad}");
         }

@@ -77,8 +77,23 @@ impl Source {
         };
         let rule = if named { Kind::System } else { self.kind };
         trust(rule, want, m.uid(), m.mode(), m.nlink(), m.is_file())?;
+        // A user's spool file is held to what `tick crontab` installs: one written by other
+        // means (a restore, an old cron) must not cost the root daemon more.
+        let cap = match self.kind {
+            Kind::User => crate::cmd_crontab::MAX_CRONTAB,
+            Kind::System => u64::MAX,
+        };
         let mut b = Vec::new();
-        std::io::Read::read_to_end(&mut f, &mut b).map_err(open_err)?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut f, cap.saturating_add(1)),
+            &mut b,
+        )
+        .map_err(open_err)?;
+        if b.len() as u64 > cap {
+            return Err(format!(
+                "larger than {cap} bytes (the crontab limit); not loaded"
+            ));
+        }
         Ok((b, owner, tick_executor::selinux::file_context(&f)))
     }
 
@@ -345,21 +360,45 @@ pub fn dir_sources(dir: &Path, kind: Kind) -> Vec<Source> {
         .collect()
 }
 
+/// How privileged a job's crontab is, for [`disambiguate`]: system crontabs, then root's, then
+/// every other user's.
+fn rank(j: &LoadedJob) -> u8 {
+    if j.origin.as_ref().is_some_and(|o| o.system) {
+        0
+    } else if j.owner == "root" {
+        1
+    } else {
+        2
+    }
+}
+
 /// Makes job IDs unique. Two entries named alike get the file name appended, then the whole
 /// source, then their position, round after round until nothing collides: one user must never
 /// be able to choose names that make another user's job collide (the scheduler keeps only the
-/// first of two equal IDs).
+/// first of two equal IDs). The most privileged of the entries sharing a name keeps it, if it
+/// alone is that privileged: a user who copies the name of root's job (or of a system job) is
+/// the one renamed, so the job's history, lock and tickd identity stay put.
 fn disambiguate(jobs: &mut [LoadedJob], warns: &mut Vec<String>) {
+    use std::collections::HashMap;
     for round in 0..16 {
-        let mut seen = std::collections::HashMap::new();
+        // Per ID: how many entries have it, and the best rank among them and how many hold it.
+        let mut seen: HashMap<String, (usize, u8, usize)> = HashMap::new();
         for j in jobs.iter() {
-            *seen.entry(j.id.clone()).or_insert(0) += 1;
+            let r = rank(j);
+            let e = seen.entry(j.id.clone()).or_insert((0, u8::MAX, 0));
+            e.0 += 1;
+            match r.cmp(&e.1) {
+                std::cmp::Ordering::Less => (e.1, e.2) = (r, 1),
+                std::cmp::Ordering::Equal => e.2 += 1,
+                std::cmp::Ordering::Greater => {}
+            }
         }
-        if seen.values().all(|n| *n == 1) {
+        if seen.values().all(|e| e.0 == 1) {
             return;
         }
         for (i, j) in jobs.iter_mut().enumerate() {
-            if seen[&j.id] < 2 {
+            let (n, best, holders) = seen[&j.id];
+            if n < 2 || (holders == 1 && rank(j) == best) {
                 continue;
             }
             let base = Path::new(&j.source)
@@ -551,13 +590,34 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
 #[derive(Default)]
 pub struct SpecCache {
     accounts: HashMap<String, Account>,
-    /// Keyed by owner and the crontab's variables.
-    envs: HashMap<(String, Vars), Arc<Vars>>,
+    /// Keyed by owner and the crontab's variables, by identity: entries that see the same env
+    /// lines share one map, so hashing or comparing its content per job would bring back the
+    /// cost of copying it (n env lines × n jobs).
+    envs: HashMap<(String, SameMap), Arc<Vars>>,
     users: HashMap<String, Arc<str>>,
     lock_dir: Option<Arc<Path>>,
 }
 
 type Vars = BTreeMap<String, String>;
+
+/// A shared map compared and hashed by address (it is kept alive with the key, so the address
+/// is not reused while the cache holds it).
+#[derive(Clone)]
+struct SameMap(Arc<Vars>);
+
+impl PartialEq for SameMap {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl Eq for SameMap {}
+
+impl std::hash::Hash for SameMap {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), h);
+    }
+}
 
 impl LoadedJob {
     /// The executor spec for this job.
@@ -579,7 +639,7 @@ impl LoadedJob {
             .clone();
         let env = cache
             .envs
-            .entry((self.owner.clone(), self.entry.env.clone()))
+            .entry((self.owner.clone(), SameMap(self.entry.env.clone())))
             .or_insert_with(|| Arc::new(cron_env(&acct, &self.entry.env)))
             .clone();
         let user = cache

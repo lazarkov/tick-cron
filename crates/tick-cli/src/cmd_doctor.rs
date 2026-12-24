@@ -78,7 +78,7 @@ pub fn cmd_doctor(app: &App, args: &[String]) -> i32 {
                 opts.command = found.entry.command.clone();
                 opts.stdin = found.entry.stdin.clone();
                 opts.raw = false;
-                entry_env = found.entry.env.clone();
+                entry_env = (*found.entry.env).clone();
                 if let Ok(a) = lookup_account(&found.owner) {
                     acct = a;
                 }

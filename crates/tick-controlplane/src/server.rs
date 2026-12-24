@@ -6,7 +6,8 @@
 //! | GET | `/`, `/ui`, `/ui/app.js`, `/ui/app.css` (the web UI; it reads the admin API) | none |
 //! | POST | `/v1/runs` | host or admin |
 //! | PUT | `/v1/hosts/{host}/jobs` | that host or admin |
-//! | POST | `/v1/hosts/{host}/token` | admin |
+//! | POST | `/v1/hosts/{host}/token[?keep_old=true]` (revokes the host's other tokens unless `keep_old`) | admin |
+//! | DELETE | `/v1/hosts/{host}/token` (revokes every token of the host) | admin |
 //! | POST | `/v1/ping/{token}[/start\|/fail]` | the ping token |
 //! | GET | `/v1/jobs`, `/v1/jobs/{id}/runs`, `/v1/alerts`, `/v1/audit` | admin |
 //! | GET | `/v1/destinations` (configured alert destinations, no secrets) | admin |
@@ -16,20 +17,37 @@
 //! is still accepted: the job's alerts fall back to the default route, the problem is written
 //! to the audit log (action `alert-route`) and returned in the response's `warnings`.
 //!
+//! A host token acts only inside its own namespace: the job IDs it pushes and reports runs
+//! for must start with `{host}:` (as the agent's IDs do), and a run ID another host reported
+//! cannot be replaced. Runs for job IDs the host never pushed (`tick exec`, jobs since
+//! removed) are kept for at most [`ServerConfig::max_unregistered_jobs`] job IDs per host;
+//! runs beyond that are ignored and counted in the response. Every job keeps at most
+//! [`ServerConfig::max_runs_per_job`] runs, and every host namespace at most
+//! [`ServerConfig::max_runs_per_host`]: past it, the host's oldest runs are deleted (down to
+//! 99% of the cap, so a host at its cap is not trimmed on every request), never a job's
+//! newest run, which the engine needs to tell when the next run is due.
+//!
+//! Ping tokens (`ping=` annotation) are credentials: at least [`MIN_PING_TOKEN_LEN`]
+//! characters from `A-Z a-z 0-9 _ -`, unique across jobs (a taken token is 409). Failed
+//! ping lookups are rate limited per client address ([`ServerConfig::ping_fail_limit`]).
+//!
 //! Errors are `{"error": "..."}`. A known path with the wrong method answers 405 with `Allow`.
 use crate::duration::{go_quote, parse_go_atoi};
 use crate::engine::{Engine, EngineError};
 use crate::notify::Router;
 use crate::store::{Store, StoreError, schedule_changed};
-use crate::{hash_token, new_token};
+use crate::{hash_token, log_safe, new_token};
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tick_api::{AlertKind, AuditEntry, HostToken, JobSpec, JobStatus, Run, RunEvent, RunStatus};
 
 /// Maximum request body (default for [`ServerConfig::max_body_bytes`]).
@@ -48,6 +66,29 @@ pub const DEFAULT_RUNS_LIMIT: usize = 50;
 pub const MAX_RUNS_LIMIT: usize = 1000;
 /// Default `limit` of `GET /v1/audit`.
 pub const DEFAULT_AUDIT_LIMIT: usize = 100;
+/// Runs kept per job (default for [`ServerConfig::max_runs_per_job`]).
+pub const DEFAULT_MAX_RUNS_PER_JOB: usize = 1000;
+/// Runs kept per host namespace (default for [`ServerConfig::max_runs_per_host`]).
+pub const DEFAULT_MAX_RUNS_PER_HOST: usize = 100_000;
+/// Hosts whose run headroom is remembered; past this the table starts over (each host is
+/// then counted again on its next report).
+pub const HOST_HEADROOM_MAX_HOSTS: usize = 10_000;
+/// Job IDs per host with runs but no inventory entry (default for
+/// [`ServerConfig::max_unregistered_jobs`]).
+pub const DEFAULT_MAX_UNREGISTERED_JOBS: usize = 100;
+/// Failed ping lookups per client address and window (default).
+pub const DEFAULT_PING_FAIL_LIMIT: u32 = 20;
+/// The window of [`DEFAULT_PING_FAIL_LIMIT`].
+pub const DEFAULT_PING_FAIL_WINDOW: Duration = Duration::from_secs(60);
+/// Client addresses tracked by the ping limiter; past this, expired entries are dropped and,
+/// if the table is still full, it starts over (memory stays bounded; tokens stay unguessable).
+pub const PING_LIMITER_MAX_ADDRS: usize = 10_000;
+/// The shortest accepted ping token: 22 characters of 64 symbols is 132 bits.
+pub const MIN_PING_TOKEN_LEN: usize = 22;
+/// The longest accepted ping token.
+pub const MAX_PING_TOKEN_LEN: usize = 128;
+/// How to make a ping token, for error messages and docs.
+pub const PING_TOKEN_HOWTO: &str = "openssl rand -hex 16";
 
 /// Configures the HTTP API. Zero limits take the defaults.
 #[derive(Clone)]
@@ -62,6 +103,19 @@ pub struct ServerConfig {
     /// The alert router, to validate `alert=` annotations at inventory time and to show
     /// destinations (None: annotations are not checked and no destinations are listed).
     pub alert_router: Option<Arc<Router>>,
+    /// Runs kept per job; older ones are deleted as new ones arrive (`usize::MAX`: all).
+    pub max_runs_per_job: usize,
+    /// Runs kept per host namespace (job IDs `{host}:...`); the oldest are deleted, never a
+    /// job's newest (`usize::MAX`: all).
+    pub max_runs_per_host: usize,
+    /// Job IDs per host that may have runs without being in its inventory (unlike the other
+    /// limits, 0 means 0: such runs are all ignored; [`ServerConfig::new`] sets the default).
+    pub max_unregistered_jobs: usize,
+    /// Failed ping lookups allowed per client address in `ping_fail_window`; then 429.
+    pub ping_fail_limit: u32,
+    pub ping_fail_window: Duration,
+    ping_limiter: Arc<PingLimiter>,
+    host_headroom: Arc<HostHeadroom>,
 }
 
 impl ServerConfig {
@@ -75,6 +129,13 @@ impl ServerConfig {
             max_batch: 0,
             max_jobs: 0,
             alert_router: None,
+            max_runs_per_job: 0,
+            max_runs_per_host: 0,
+            max_unregistered_jobs: DEFAULT_MAX_UNREGISTERED_JOBS,
+            ping_fail_limit: 0,
+            ping_fail_window: Duration::ZERO,
+            ping_limiter: Arc::default(),
+            host_headroom: Arc::default(),
         }
     }
 }
@@ -85,6 +146,14 @@ pub fn router(mut cfg: ServerConfig) -> axum::Router {
     cfg.max_body_bytes = def(cfg.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
     cfg.max_batch = def(cfg.max_batch, DEFAULT_MAX_BATCH);
     cfg.max_jobs = def(cfg.max_jobs, DEFAULT_MAX_JOBS);
+    cfg.max_runs_per_job = def(cfg.max_runs_per_job, DEFAULT_MAX_RUNS_PER_JOB);
+    cfg.max_runs_per_host = def(cfg.max_runs_per_host, DEFAULT_MAX_RUNS_PER_HOST);
+    if cfg.ping_fail_limit == 0 {
+        cfg.ping_fail_limit = DEFAULT_PING_FAIL_LIMIT;
+    }
+    if cfg.ping_fail_window.is_zero() {
+        cfg.ping_fail_window = DEFAULT_PING_FAIL_WINDOW;
+    }
     axum::Router::new()
         .fallback(dispatch)
         .with_state(Arc::new(cfg))
@@ -94,6 +163,21 @@ pub fn router(mut cfg: ServerConfig) -> axum::Router {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IngestResult {
     pub accepted: usize,
+    /// Runs not stored because their host already has
+    /// [`ServerConfig::max_unregistered_jobs`] job IDs with runs but no inventory entry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ignored: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The response to `DELETE /v1/hosts/{host}/token`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RevokeResult {
+    pub host: String,
+    pub revoked: usize,
 }
 
 /// The response to `PUT /v1/hosts/{host}/jobs`.
@@ -129,6 +213,7 @@ enum RouteId {
     PostRuns,
     PutJobs,
     HostToken,
+    RevokeTokens,
     Ping(RunStatus),
     Jobs,
     Runs,
@@ -156,6 +241,11 @@ const ROUTES: &[(Method, &str, RouteId)] = &[
     (Method::POST, "/v1/runs", RouteId::PostRuns),
     (Method::PUT, "/v1/hosts/{host}/jobs", RouteId::PutJobs),
     (Method::POST, "/v1/hosts/{host}/token", RouteId::HostToken),
+    (
+        Method::DELETE,
+        "/v1/hosts/{host}/token",
+        RouteId::RevokeTokens,
+    ),
     (
         Method::POST,
         "/v1/ping/{token}",
@@ -270,7 +360,13 @@ async fn dispatch(State(s): State<Srv>, req: Request) -> Response {
     match route {
         RouteId::Healthz => json(StatusCode::OK, &serde_json::json!({"status": "ok"})),
         RouteId::Ui(a) => crate::ui::response(a),
-        RouteId::Ping(status) => ping(r, &cap(&mut caps), status).await,
+        RouteId::Ping(status) => {
+            let client = parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip());
+            ping(r, &cap(&mut caps), status, client).await
+        }
         _ => {
             let p = match authenticate(&s, &parts.headers) {
                 Err(e) => return internal(&parts.method, parts.uri.path(), &e.to_string()),
@@ -292,6 +388,7 @@ async fn dispatch(State(s): State<Srv>, req: Request) -> Response {
                 RouteId::PostRuns => post_runs(r, &p).await,
                 RouteId::PutJobs => put_jobs(r, &p, &cap(&mut caps)).await,
                 RouteId::HostToken => post_host_token(r, &cap(&mut caps)),
+                RouteId::RevokeTokens => delete_host_tokens(r, &cap(&mut caps)),
                 RouteId::Jobs => get_jobs(r),
                 RouteId::Runs => get_runs(r, &cap(&mut caps)),
                 RouteId::Alerts => get_alerts(r),
@@ -474,6 +571,8 @@ async fn post_runs(r: Req<'_>, p: &Principal) -> HandlerResult {
     }
     // Validate the whole batch first so a bad event cannot half-apply it.
     let mut runs: Vec<Run> = Vec::with_capacity(events.len());
+    // Job IDs of this batch that are not in the inventory and have no runs yet.
+    let mut new_unregistered: Vec<String> = Vec::new();
     for (i, ev) in events.into_iter().enumerate() {
         let mut run = ev.run;
         if run.id.is_empty() || run.job_id.is_empty() {
@@ -494,14 +593,31 @@ async fn post_runs(r: Req<'_>, p: &Principal) -> HandlerResult {
                 );
                 return Ok(err(StatusCode::FORBIDDEN, &msg));
             }
-            if let Some(rec) = s.store.job(&run.job_id)?
-                && rec.spec.host != p.host
-            {
+            if !in_namespace(&run.job_id, &p.host) {
                 let msg = format!(
-                    "event {i}: job {} belongs to another host",
-                    go_quote(&run.job_id)
+                    "event {i}: job {} is outside the namespace of host {} (job IDs must start with {})",
+                    go_quote(&run.job_id),
+                    go_quote(&p.host),
+                    go_quote(&format!("{}:", p.host))
                 );
                 return Ok(err(StatusCode::FORBIDDEN, &msg));
+            }
+            match s.store.job(&run.job_id)? {
+                Some(rec) if rec.spec.host != p.host => {
+                    let msg = format!(
+                        "event {i}: job {} belongs to another host",
+                        go_quote(&run.job_id)
+                    );
+                    return Ok(err(StatusCode::FORBIDDEN, &msg));
+                }
+                Some(_) => {}
+                None => {
+                    if !new_unregistered.contains(&run.job_id)
+                        && s.store.last_run(&run.job_id)?.is_none()
+                    {
+                        new_unregistered.push(run.job_id.clone());
+                    }
+                }
             }
         }
         go_zero_to_none(&mut run.scheduled);
@@ -510,18 +626,148 @@ async fn post_runs(r: Req<'_>, p: &Principal) -> HandlerResult {
         run.stderr_tail = truncate_tail(&run.stderr_tail, MAX_TAIL_BYTES);
         runs.push(run);
     }
-    for run in &runs {
-        s.store.put_run(run)?;
-        if let Err(e) = s.engine.observe_run(run).await {
-            tracing::error!(run = %run.id, job = %run.job_id, err = %e, "observe run");
+    // Runs for job IDs the host never pushed (tick exec, removed jobs) are kept for a bounded
+    // number of job IDs, so one token cannot fill the database with made-up jobs.
+    let mut refused: BTreeSet<String> = BTreeSet::new();
+    if !new_unregistered.is_empty() {
+        let have = s.store.unregistered_run_jobs(&p.host)?;
+        let room = s.max_unregistered_jobs.saturating_sub(have);
+        refused.extend(new_unregistered.into_iter().skip(room));
+    }
+    let before = runs.len();
+    runs.retain(|r| !refused.contains(&r.job_id));
+    let ignored = before - runs.len();
+    if ignored > 0 {
+        tracing::warn!(
+            host = %log_safe(&p.host),
+            ignored,
+            jobs = %log_safe(&refused.iter().cloned().collect::<Vec<_>>().join(",")),
+            limit = s.max_unregistered_jobs,
+            "runs for job IDs not in the host's inventory ignored: too many such job IDs"
+        );
+    }
+    let mut touched: BTreeSet<&str> = BTreeSet::new();
+    for (i, run) in runs.iter().enumerate() {
+        match s.store.put_run(run) {
+            Err(StoreError::Duplicate(e)) => {
+                // Earlier events of the batch are stored; this one and the rest are not.
+                return Ok(err(StatusCode::CONFLICT, &format!("event {i}: {e}")));
+            }
+            other => other?,
         }
+        touched.insert(&run.job_id);
+        if let Err(e) = s.engine.observe_run(run).await {
+            tracing::error!(run = %log_safe(&run.id), job = %log_safe(&run.job_id), err = %e, "observe run");
+        }
+    }
+    let mut hosts: BTreeSet<&str> = BTreeSet::new();
+    for job in touched {
+        s.store.trim_runs(job, s.max_runs_per_job)?;
+        if let Some((host, _)) = job.split_once(':') {
+            hosts.insert(host);
+        }
+    }
+    for host in hosts {
+        let added = runs
+            .iter()
+            .filter(|r| in_namespace(&r.job_id, host))
+            .count();
+        enforce_host_cap(s, host, added)?;
     }
     Ok(json(
         StatusCode::OK,
         &IngestResult {
             accepted: runs.len(),
+            ignored,
         },
     ))
+}
+
+/// How many more runs each host may store before it must be counted again. Runs are only
+/// added by the handlers that call [`enforce_host_cap`], and deletions (per-job trimming,
+/// retention) only add room, so this never overstates the room (but for reports racing each
+/// other, which can overshoot the cap by the runs they carry until the next count). A host
+/// is thus counted (one index range count) about once per `max_runs_per_host / 100` runs,
+/// not on every request.
+#[derive(Default)]
+struct HostHeadroom {
+    by_host: Mutex<HashMap<String, usize>>,
+}
+
+/// Applies [`ServerConfig::max_runs_per_host`] to `host` after `added` of its runs were
+/// stored: once its remembered headroom is used up, counts its runs and, if they exceed the
+/// cap, deletes the oldest down to 99% of it (never a job's newest run).
+fn enforce_host_cap(s: &ServerConfig, host: &str, added: usize) -> Result<(), StoreError> {
+    if s.max_runs_per_host == usize::MAX {
+        return Ok(());
+    }
+    {
+        let mut m = s
+            .host_headroom
+            .by_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(room) = m.get_mut(host)
+            && *room >= added
+        {
+            *room -= added;
+            return Ok(());
+        }
+    }
+    let max = s.max_runs_per_host;
+    let mut have = s.store.host_run_count(host)?;
+    if have > max {
+        let keep = max - max / 100;
+        let deleted = s.store.trim_host_runs(host, keep)?;
+        have -= deleted.min(have);
+        tracing::info!(
+            host = %log_safe(host),
+            deleted,
+            limit = max,
+            "host run cap reached: oldest runs deleted"
+        );
+    }
+    let mut m = s
+        .host_headroom
+        .by_host
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !m.contains_key(host) && m.len() >= HOST_HEADROOM_MAX_HOSTS {
+        m.clear();
+    }
+    m.insert(host.to_string(), max.saturating_sub(have));
+    Ok(())
+}
+
+/// Whether `job_id` is in the namespace of `host`: `{host}:...`.
+fn in_namespace(job_id: &str, host: &str) -> bool {
+    job_id
+        .strip_prefix(host)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Why `host` cannot get a token, if it cannot. Host names end at the first `:` of a job
+/// ID, so they cannot contain one.
+fn host_name_problem(host: &str) -> Option<String> {
+    if host.len() > 255 {
+        return Some("host name longer than 255 bytes".into());
+    }
+    host.chars()
+        .find(|c| *c == ':' || *c == '/' || c.is_whitespace() || c.is_control())
+        .map(|c| format!("host name {} must not contain {c:?}", go_quote(host)))
+}
+
+/// Why `tok` is not an acceptable ping token, if it is not.
+pub fn ping_token_problem(tok: &str) -> Option<String> {
+    let ok_chars = tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if tok.len() < MIN_PING_TOKEN_LEN || tok.len() > MAX_PING_TOKEN_LEN || !ok_chars {
+        return Some(format!(
+            "ping token must be {MIN_PING_TOKEN_LEN} to {MAX_PING_TOKEN_LEN} characters from A-Z a-z 0-9 _ - (it is a credential; generate one with `{PING_TOKEN_HOWTO}`)"
+        ));
+    }
+    None
 }
 
 async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
@@ -568,13 +814,31 @@ async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
             );
             return Ok(err(StatusCode::BAD_REQUEST, &msg));
         }
+        if !p.admin && !in_namespace(&j.id, host) {
+            let msg = format!(
+                "job {}: id must start with {} (the token's host)",
+                go_quote(&j.id),
+                go_quote(&format!("{host}:"))
+            );
+            return Ok(err(StatusCode::FORBIDDEN, &msg));
+        }
+        if let Some(tok) = j.annotations.get(tick_api::annotations::PING)
+            && let Some(why) = ping_token_problem(tok)
+        {
+            let msg = format!("job {}: {why}", go_quote(&j.id));
+            return Ok(err(StatusCode::BAD_REQUEST, &msg));
+        }
     }
     let now = s.engine.now();
     let d = match s.store.upsert_jobs_diff(host, &jobs, now) {
-        Err(e @ StoreError::Conflict(_)) => return Ok(err(StatusCode::CONFLICT, &e.to_string())),
+        Err(e @ (StoreError::Conflict(_) | StoreError::Duplicate(_))) => {
+            return Ok(err(StatusCode::CONFLICT, &e.to_string()));
+        }
         other => other?,
     };
     let actor = p.actor();
+    // Names, commands and annotations come from the agent: escape control characters so an
+    // audit message is one line of plain text wherever it is shown.
     let audit = |job_id: &str, action: &str, msg: String| {
         let e = AuditEntry {
             id: 0,
@@ -583,10 +847,10 @@ async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
             actor: actor.clone(),
             job_id: job_id.into(),
             action: action.into(),
-            message: msg,
+            message: log_safe(&msg).into_owned(),
         };
         if let Err(e) = s.store.add_audit(&e) {
-            tracing::error!(host, job = job_id, err = %e, "audit write failed");
+            tracing::error!(host = %log_safe(host), job = %log_safe(job_id), err = %e, "audit write failed");
         }
     };
     for j in &d.added {
@@ -611,7 +875,7 @@ async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
             ),
         );
         if let Err(e) = s.engine.job_removed(j, now).await {
-            tracing::error!(job = %j.id, err = %e, "resolve alerts of removed job");
+            tracing::error!(job = %log_safe(&j.id), err = %e, "resolve alerts of removed job");
         }
     }
     for c in &d.changed {
@@ -627,7 +891,7 @@ async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
         if schedule_changed(&c.old, &c.new)
             && let Err(e) = s.engine.schedule_changed(&c.new, now).await
         {
-            tracing::error!(job = %c.new.id, err = %e, "resolve missed alert after schedule change");
+            tracing::error!(job = %log_safe(&c.new.id), err = %e, "resolve missed alert after schedule change");
         }
     }
     let mut warnings = Vec::new();
@@ -643,7 +907,7 @@ async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
         let Some(msg) = router.as_ref().and_then(|r| route_warning(r, j)) else {
             continue;
         };
-        tracing::warn!(host, job = %j.id, "{msg}");
+        tracing::warn!(host = %log_safe(host), job = %log_safe(&j.id), "{msg}");
         audit(&j.id, "alert-route", msg.clone());
         warnings.push(msg);
     }
@@ -668,12 +932,14 @@ pub fn route_warning(router: &Router, j: &JobSpec) -> Option<String> {
         return None;
     }
     let name = if j.name.is_empty() { &j.id } else { &j.name };
-    Some(format!(
+    let msg = format!(
         "job {name}: alert={}: {}; alerts also go to the default route {}",
         go_quote(plan.annotation.as_deref().unwrap_or_default()),
         plan.rejected.join("; "),
         go_quote(&plan.default)
-    ))
+    );
+    // The job name and the routes come from the agent; this goes to logs and the audit log.
+    Some(log_safe(&msg).into_owned())
 }
 
 fn tz_suffix(tz: &str) -> String {
@@ -716,19 +982,32 @@ pub fn describe_change(a: &JobSpec, b: &JobSpec) -> String {
 
 fn post_host_token(r: Req<'_>, host: &str) -> HandlerResult {
     let s = r.s;
+    if let Some(why) = host_name_problem(host) {
+        return Ok(err(StatusCode::BAD_REQUEST, &why));
+    }
+    let keep_old = match r.param("keep_old") {
+        v if v.is_empty() => false,
+        v => match parse_go_bool(&v) {
+            Some(b) => b,
+            None => return Ok(err(StatusCode::BAD_REQUEST, "keep_old must be a boolean")),
+        },
+    };
+    // A new token replaces the old ones (so minting is also how a leaked token is rotated
+    // out); keep_old=true keeps them valid for a staged rollout, until DELETE revokes all.
+    let revoked = if keep_old {
+        0
+    } else {
+        s.store.revoke_host_tokens(host)?
+    };
     let tok = new_token("tkh_");
     s.store
         .put_host_token(host, &hash_token(&tok), s.engine.now())?;
-    let entry = AuditEntry {
-        id: 0,
-        host: host.into(),
-        at: s.engine.now(),
-        actor: "admin".into(),
-        job_id: String::new(),
-        action: "token".into(),
-        message: "minted host token".into(),
+    let message = match (keep_old, revoked) {
+        (true, _) => "minted host token (previous tokens kept)".to_string(),
+        (false, 0) => "minted host token".to_string(),
+        (false, n) => format!("minted host token; revoked {n} previous"),
     };
-    let _ = s.store.add_audit(&entry);
+    token_audit(s, host, message);
     Ok(json(
         StatusCode::CREATED,
         &HostToken {
@@ -738,13 +1017,117 @@ fn post_host_token(r: Req<'_>, host: &str) -> HandlerResult {
     ))
 }
 
+fn delete_host_tokens(r: Req<'_>, host: &str) -> HandlerResult {
+    let s = r.s;
+    let revoked = s.store.revoke_host_tokens(host)?;
+    token_audit(s, host, format!("revoked {revoked} host token(s)"));
+    Ok(json(
+        StatusCode::OK,
+        &RevokeResult {
+            host: host.into(),
+            revoked,
+        },
+    ))
+}
+
+fn token_audit(s: &ServerConfig, host: &str, message: String) {
+    let entry = AuditEntry {
+        id: 0,
+        host: host.into(),
+        at: s.engine.now(),
+        actor: "admin".into(),
+        job_id: String::new(),
+        action: "token".into(),
+        message,
+    };
+    let _ = s.store.add_audit(&entry);
+}
+
+/// Counts failed ping lookups per client address in fixed windows. Bounded memory.
+#[derive(Default)]
+struct PingLimiter {
+    by_addr: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+
+/// One limiter key per client: IPv4 addresses (also IPv4-mapped IPv6) as is, IPv6 by /64
+/// (one end site), `None` as 0.0.0.0. tickd's per-address connection cap uses it too.
+pub fn limiter_key(ip: Option<IpAddr>) -> IpAddr {
+    match ip {
+        None => IpAddr::from([0u8; 4]),
+        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let mut seg = v6.segments();
+                seg[4..].fill(0);
+                IpAddr::from(seg)
+            }
+        },
+        Some(v4) => v4,
+    }
+}
+
+impl PingLimiter {
+    /// How long `ip` must wait, if it has used up its failures.
+    fn blocked(&self, ip: IpAddr, limit: u32, window: Duration) -> Option<Duration> {
+        let m = self.by_addr.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, n) = *m.get(&ip)?;
+        let age = start.elapsed();
+        (age < window && n >= limit).then(|| window - age)
+    }
+
+    fn failed(&self, ip: IpAddr, window: Duration) {
+        let mut m = self.by_addr.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.contains_key(&ip) && m.len() >= PING_LIMITER_MAX_ADDRS {
+            m.retain(|_, (start, _)| start.elapsed() < window);
+            if m.len() >= PING_LIMITER_MAX_ADDRS {
+                m.clear();
+            }
+        }
+        let e = m.entry(ip).or_insert((Instant::now(), 0));
+        if e.0.elapsed() >= window {
+            *e = (Instant::now(), 0);
+        }
+        e.1 = e.1.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_addr.lock().unwrap().len()
+    }
+}
+
 /// Records a heartbeat for the job whose `ping` annotation is the URL token. The URL token is
 /// the credential (as with Healthchecks-style pings), so no bearer token is required.
-async fn ping(r: Req<'_>, token: &str, status: RunStatus) -> Response {
+async fn ping(r: Req<'_>, token: &str, status: RunStatus, client: Option<IpAddr>) -> Response {
     let (s, path) = (r.s, r.path);
-    let job = match s.store.job_by_ping_token(token) {
+    let key = limiter_key(client);
+    if let Some(wait) = s
+        .ping_limiter
+        .blocked(key, s.ping_fail_limit, s.ping_fail_window)
+    {
+        let mut resp = err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many unknown ping tokens from this address; try again later",
+        );
+        if let Ok(v) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+    // A token that could not be registered today (too short, odd characters) is refused
+    // without a lookup, so weak tokens stored by older versions stop working.
+    let found = if ping_token_problem(token).is_some() {
+        Ok(None)
+    } else {
+        s.store.job_by_ping_token(token)
+    };
+    let job = match found {
+        Err(StoreError::Duplicate(e)) => return err(StatusCode::CONFLICT, &e),
         Err(e) => return internal(&Method::POST, path, &e.to_string()),
-        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown ping token"),
+        Ok(None) => {
+            s.ping_limiter.failed(key, s.ping_fail_window);
+            return err(StatusCode::NOT_FOUND, "unknown ping token");
+        }
         Ok(Some(j)) => j,
     };
     let body = match read_body(r.body, s.max_body_bytes).await {
@@ -784,7 +1167,11 @@ async fn ping(r: Req<'_>, token: &str, status: RunStatus) -> Response {
         run.stdout_tail = truncate_tail(&String::from_utf8_lossy(&body), MAX_PING_BODY_BYTES);
         s.store.put_run(&run)?;
         if let Err(e) = s.engine.observe_run(&run).await {
-            tracing::error!(job = %job.id, err = %e, "observe heartbeat");
+            tracing::error!(job = %log_safe(&job.id), err = %e, "observe heartbeat");
+        }
+        s.store.trim_runs(&job.id, s.max_runs_per_job)?;
+        if let Some((host, _)) = job.id.split_once(':') {
+            enforce_host_cap(s, host, 1)?;
         }
         Ok(json(
             StatusCode::OK,

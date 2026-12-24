@@ -9,6 +9,8 @@ use tick_api::{Alert, AuditEntry, HostToken, JobStatus};
 use tower::ServiceExt;
 
 const ADMIN: &str = "admin-secret";
+/// A ping token that meets the policy (22+ characters from [A-Za-z0-9_-]).
+const PING: &str = "pg_0123456789abcdefABCDEF";
 
 struct Api {
     f: EngineFixture,
@@ -272,7 +274,7 @@ async fn inventory_push_and_audit() {
 async fn inventory_validation() {
     let a = new_api(|c| c.max_jobs = 2);
     let tok = a.host_token("web1").await;
-    let j = spec("a", "every 1h");
+    let j = spec("web1:a", "every 1h");
     a.expect(
         "PUT",
         "/v1/hosts/web2/jobs",
@@ -305,7 +307,7 @@ async fn inventory_validation() {
         400,
     )
     .await;
-    let three = specs("", &[j.clone(), spec("b", ""), spec("c", "")]);
+    let three = specs("", &[j.clone(), spec("web1:b", ""), spec("web1:c", "")]);
     a.expect("PUT", "/v1/hosts/web1/jobs", &tok, js(&three), 413)
         .await;
     a.expect(
@@ -339,7 +341,7 @@ async fn inventory_validation() {
     let e: ErrorBody = serde_json::from_slice(&out).unwrap();
     assert_eq!(
         e.error,
-        r#"controlplane: job id owned by another host: "a" belongs to "web1""#
+        r#"controlplane: job id owned by another host: "web1:a" belongs to "web1""#
     );
     // A JSON null is an empty inventory.
     let res: InventoryResult = a
@@ -564,7 +566,7 @@ async fn ping_heartbeats() {
     let a = new_api(|_| {});
     let job = JobSpec {
         name: "nightly deploy".into(),
-        annotations: annotations(&[("ping", "p-123")]),
+        annotations: annotations(&[("ping", PING)]),
         ..spec("gha:deploy", "every 24h")
     };
     a.expect("PUT", "/v1/hosts/gha/jobs", ADMIN, js(&[job]), 200)
@@ -573,11 +575,17 @@ async fn ping_heartbeats() {
 
     a.f.clock.set(t0() + hours(1));
     let start: PingResult = a
-        .get("POST", "/v1/ping/p-123/start", "", B::None, 200)
+        .get("POST", &format!("/v1/ping/{PING}/start"), "", B::None, 200)
         .await;
     a.f.clock.set(t0() + hours(1) + mins(3));
     let done: PingResult = a
-        .get("POST", "/v1/ping/p-123", "", raw("deployed v42"), 200)
+        .get(
+            "POST",
+            &format!("/v1/ping/{PING}"),
+            "",
+            raw("deployed v42"),
+            200,
+        )
         .await;
     assert!(
         !start.run_id.is_empty() && done.run_id == start.run_id,
@@ -596,7 +604,9 @@ async fn ping_heartbeats() {
 
     // A bare /fail creates a failed run and opens an alert; success resolves it.
     a.f.clock.set(t0() + hours(25));
-    let fail: PingResult = a.get("POST", "/v1/ping/p-123/fail", "", B::None, 200).await;
+    let fail: PingResult = a
+        .get("POST", &format!("/v1/ping/{PING}/fail"), "", B::None, 200)
+        .await;
     assert_ne!(fail.run_id, done.run_id, "fail reused a finished run");
     let r = a.f.store.last_run("gha:deploy").unwrap().unwrap();
     assert!(r.exit_code == 1 && r.reason == "heartbeat /fail", "{r:?}");
@@ -605,25 +615,33 @@ async fn ping_heartbeats() {
         "no failed alert from /fail"
     );
     a.f.clock.set(t0() + hours(26));
-    a.expect("POST", "/v1/ping/p-123", "", B::None, 200).await;
+    a.expect("POST", &format!("/v1/ping/{PING}"), "", B::None, 200)
+        .await;
     assert!(a.f.open().is_empty(), "success ping did not resolve");
-    a.expect("GET", "/v1/ping/p-123", "", B::None, 405).await; // POST only
+    a.expect("GET", &format!("/v1/ping/{PING}"), "", B::None, 405)
+        .await; // POST only
 }
 
 #[tokio::test]
 async fn ping_body_limits() {
     let a = new_api(|c| c.max_body_bytes = 32 << 10);
     let job = JobSpec {
-        annotations: annotations(&[("ping", "p")]),
+        annotations: annotations(&[("ping", PING)]),
         ..spec("gha:x", "")
     };
     a.expect("PUT", "/v1/hosts/gha/jobs", ADMIN, js(&[job]), 200)
         .await;
-    a.expect("POST", "/v1/ping/p", "", raw(&"x".repeat(40 << 10)), 413)
-        .await;
     a.expect(
         "POST",
-        "/v1/ping/p",
+        &format!("/v1/ping/{PING}"),
+        "",
+        raw(&"x".repeat(40 << 10)),
+        413,
+    )
+    .await;
+    a.expect(
+        "POST",
+        &format!("/v1/ping/{PING}"),
         "",
         raw(&format!("{}END", "y".repeat(20 << 10))),
         200,
@@ -641,7 +659,7 @@ async fn removed_job_alerts_resolve() {
         "PUT",
         "/v1/hosts/web1/jobs",
         &tok,
-        js(&[spec("a", "every 1h")]),
+        js(&[spec("web1:a", "every 1h")]),
         200,
     )
     .await;
@@ -779,7 +797,8 @@ async fn store_failures_are_500() {
     a.expect("GET", "/v1/audit", ADMIN, B::None, 500).await;
     a.expect("POST", "/v1/hosts/h/token", ADMIN, B::None, 500)
         .await;
-    a.expect("POST", "/v1/ping/p", "", B::None, 500).await;
+    a.expect("POST", &format!("/v1/ping/{PING}"), "", B::None, 500)
+        .await;
     a.expect(
         "PUT",
         "/v1/hosts/h/jobs",
@@ -808,6 +827,8 @@ struct Flaky {
     fail_last_run: bool,
     fail_alerts: bool,
     fail_put_run: bool,
+    /// Counts host_run_count calls.
+    host_counts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 macro_rules! fwd {
@@ -839,6 +860,11 @@ impl Store for Flaky {
         audit_log(h: &str, l: usize) -> crate::store::StoreResult<Vec<AuditEntry>>;
         put_host_token(h: &str, t: &str, at: Timestamp) -> crate::store::StoreResult<()>;
         host_by_token_hash(t: &str) -> crate::store::StoreResult<Option<String>>;
+        revoke_host_tokens(h: &str) -> crate::store::StoreResult<usize>;
+        trim_runs(j: &str, k: usize) -> crate::store::StoreResult<usize>;
+        delete_runs_before(b: Timestamp) -> crate::store::StoreResult<usize>;
+        unregistered_run_jobs(h: &str) -> crate::store::StoreResult<usize>;
+        trim_host_runs(h: &str, keep: usize) -> crate::store::StoreResult<usize>;
     }
     fn job(&self, id: &str) -> crate::store::StoreResult<Option<crate::store::JobRecord>> {
         if self.fail_job {
@@ -868,6 +894,11 @@ impl Store for Flaky {
             self.m.job_alerts(j, o)
         }
     }
+    fn host_run_count(&self, h: &str) -> crate::store::StoreResult<usize> {
+        self.host_counts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.m.host_run_count(h)
+    }
     fn put_run(&self, r: &Run) -> crate::store::StoreResult<()> {
         if self.fail_put_run {
             down()
@@ -887,6 +918,7 @@ fn flaky_api(set: impl FnOnce(&mut Flaky)) -> (Api, Arc<MemStore>) {
         fail_last_run: false,
         fail_alerts: false,
         fail_put_run: false,
+        host_counts: Arc::default(),
     };
     set(&mut fl);
     let store: Arc<dyn Store> = Arc::new(fl);
@@ -976,17 +1008,20 @@ async fn partial_store_failures() {
     // Ping: last_run fails while closing a heartbeat; put_run fails.
     let ping_job = JobSpec {
         host: "gha".into(),
-        annotations: annotations(&[("ping", "p")]),
+        annotations: annotations(&[("ping", PING)]),
         ..spec("gha:x", "")
     };
     let (a, m) = flaky_api(|f| f.fail_last_run = true);
     m.upsert_jobs_diff("gha", std::slice::from_ref(&ping_job), t0())
         .unwrap();
-    a.expect("POST", "/v1/ping/p", "", B::None, 500).await;
-    a.expect("POST", "/v1/ping/p/start", "", B::None, 200).await; // observe error is only logged
+    a.expect("POST", &format!("/v1/ping/{PING}"), "", B::None, 500)
+        .await;
+    a.expect("POST", &format!("/v1/ping/{PING}/start"), "", B::None, 200)
+        .await; // observe error is only logged
     let (a, m) = flaky_api(|f| f.fail_put_run = true);
     m.upsert_jobs_diff("gha", &[ping_job], t0()).unwrap();
-    a.expect("POST", "/v1/ping/p/start", "", B::None, 500).await;
+    a.expect("POST", &format!("/v1/ping/{PING}/start"), "", B::None, 500)
+        .await;
 }
 
 #[test]
@@ -1291,4 +1326,593 @@ async fn destinations_and_job_routes_endpoints() {
     let b = new_api(|_| {});
     let list: crate::DestinationList = b.get("GET", "/v1/destinations", ADMIN, B::None, 200).await;
     assert_eq!(list, crate::DestinationList::default());
+}
+
+// ---- security: the attacks of the red-team pass must fail ----
+
+impl Api {
+    /// A ping as it arrives through tickd's listener, which records the client address.
+    async fn ping_from(&self, ip: &str, path: &str) -> (StatusCode, HeaderMap) {
+        let addr: SocketAddr = format!("{ip}:40000").parse().unwrap();
+        let mut req = HttpRequest::builder()
+            .method("POST")
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(addr));
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        (resp.status(), resp.headers().clone())
+    }
+}
+
+/// Finding 2: a host token can neither squat another host's job IDs nor forge or overwrite
+/// its runs.
+#[tokio::test]
+async fn host_tokens_stay_in_their_own_namespace() {
+    let a = new_api(|_| {});
+    let web = a.host_token("web-1").await;
+    let evil = a.host_token("evil-host").await;
+    let real = [spec("web-1:nightly-db", "every 24h")];
+
+    // Squatting web-1's job ID before web-1 registers it is refused; web-1 then registers.
+    let out = a
+        .expect("PUT", "/v1/hosts/evil-host/jobs", &evil, js(&real), 403)
+        .await;
+    assert!(String::from_utf8_lossy(&out).contains(r#"id must start with \"evil-host:\""#));
+    a.expect("PUT", "/v1/hosts/web-1/jobs", &web, js(&real), 200)
+        .await;
+    // "evil" is a prefix of "evil-host", not its namespace.
+    a.expect(
+        "PUT",
+        "/v1/hosts/evil-host/jobs",
+        &evil,
+        js(&[spec("evil:x", "")]),
+        403,
+    )
+    .await;
+
+    // Pre-seeding runs for a job web-1 has not registered yet, and runs for its registered one.
+    for job in ["web-1:backup", "web-1:nightly-db"] {
+        a.expect(
+            "POST",
+            "/v1/runs",
+            &evil,
+            js(&[run1("fake", job, t0(), RunStatus::Succeeded)]),
+            403,
+        )
+        .await;
+    }
+    assert!(a.f.store.last_run("web-1:backup").unwrap().is_none());
+
+    // Overwriting web-1's run by reusing its run ID under the attacker's own job.
+    a.expect(
+        "POST",
+        "/v1/runs",
+        &web,
+        js(&[run1("real-1", "web-1:nightly-db", t0(), RunStatus::Failed)]),
+        200,
+    )
+    .await;
+    let out = a
+        .expect(
+            "POST",
+            "/v1/runs",
+            &evil,
+            js(&[run1("real-1", "evil-host:x", t0(), RunStatus::Succeeded)]),
+            409,
+        )
+        .await;
+    assert!(String::from_utf8_lossy(&out).contains("reported by another host"));
+    let r = a.f.store.last_run("web-1:nightly-db").unwrap().unwrap();
+    assert!(
+        r.id == "real-1" && r.status == RunStatus::Failed && r.host == "web-1",
+        "{r:?}"
+    );
+    assert!(a.f.store.last_run("evil-host:x").unwrap().is_none());
+    // The owner may still update its own run.
+    a.expect(
+        "POST",
+        "/v1/runs",
+        &web,
+        js(&[run1(
+            "real-1",
+            "web-1:nightly-db",
+            t0(),
+            RunStatus::Succeeded,
+        )]),
+        200,
+    )
+    .await;
+
+    // Admin keeps acting for any host, inside or outside the namespace.
+    a.expect(
+        "PUT",
+        "/v1/hosts/legacy/jobs",
+        ADMIN,
+        js(&[spec("plain-id", "")]),
+        200,
+    )
+    .await;
+    // A host name with ':' would make namespaces overlap ("a" vs "a:b"): no token for it.
+    a.expect("POST", "/v1/hosts/a:b/token", ADMIN, B::None, 400)
+        .await;
+    a.expect("POST", "/v1/hosts/a%0Ab/token", ADMIN, B::None, 400)
+        .await;
+}
+
+/// Finding 7 (storage): runs per job are capped, and so are job IDs with runs but no
+/// inventory entry (one token flooding made-up jobs).
+#[tokio::test]
+async fn run_storage_is_bounded() {
+    let a = new_api(|c| {
+        c.max_runs_per_job = 3;
+        c.max_unregistered_jobs = 2;
+    });
+    let tok = a.host_token("web1").await;
+    a.expect(
+        "PUT",
+        "/v1/hosts/web1/jobs",
+        &tok,
+        js(&[spec("web1:a", "every 1h")]),
+        200,
+    )
+    .await;
+    let batch: Vec<RunEvent> = (0..5)
+        .map(|i| {
+            run1(
+                &format!("r{i}"),
+                "web1:a",
+                t0() + hours(i),
+                RunStatus::Succeeded,
+            )
+        })
+        .collect();
+    let ir: IngestResult = a.get("POST", "/v1/runs", &tok, js(&batch), 200).await;
+    assert_eq!(ir.accepted, 5);
+    let ids: Vec<String> =
+        a.f.store
+            .runs("web1:a", None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+    assert_eq!(ids, ["r4", "r3", "r2"], "oldest runs not trimmed");
+
+    // tick exec style runs (job not in the inventory): two job IDs fit, the third does not.
+    let adhoc = |id: &str, job: &str| run1(id, job, t0(), RunStatus::Succeeded);
+    let ir: IngestResult = a
+        .get(
+            "POST",
+            "/v1/runs",
+            &tok,
+            js(&[
+                adhoc("x1", "web1:x1"),
+                adhoc("x2", "web1:x2"),
+                adhoc("x3", "web1:x3"),
+                adhoc("x3b", "web1:x3"),
+            ]),
+            200,
+        )
+        .await;
+    assert_eq!(
+        ir,
+        IngestResult {
+            accepted: 2,
+            ignored: 2
+        }
+    );
+    assert!(a.f.store.last_run("web1:x3").unwrap().is_none());
+    // Known unregistered job IDs keep working; new ones stay refused.
+    let ir: IngestResult = a
+        .get(
+            "POST",
+            "/v1/runs",
+            &tok,
+            js(&[adhoc("x1b", "web1:x1"), adhoc("x4", "web1:x4")]),
+            200,
+        )
+        .await;
+    assert_eq!((ir.accepted, ir.ignored), (1, 1));
+    let v: serde_json::Value = a
+        .get(
+            "POST",
+            "/v1/runs",
+            &tok,
+            js(&[adhoc("x1c", "web1:x1")]),
+            200,
+        )
+        .await;
+    assert_eq!(
+        v,
+        serde_json::json!({"accepted": 1}),
+        "ignored omitted when 0"
+    );
+    // 0 refuses every run of an unregistered job.
+    let b = new_api(|c| c.max_unregistered_jobs = 0);
+    let tok = b.host_token("web1").await;
+    let ir: IngestResult = b
+        .get("POST", "/v1/runs", &tok, js(&[adhoc("y", "web1:y")]), 200)
+        .await;
+    assert_eq!((ir.accepted, ir.ignored), (0, 1));
+}
+
+/// A host past -max-runs-per-host loses its oldest runs, never a job's newest; other hosts
+/// keep theirs; heartbeats count too; and the host is not counted on every request.
+#[tokio::test]
+async fn run_storage_per_host_is_bounded() {
+    let a = new_api(|c| c.max_runs_per_host = 10);
+    let (t1, t2) = (a.host_token("web1").await, a.host_token("web2").await);
+    let mut ping = spec("web1:p", "every 1h");
+    ping.annotations.insert("ping".into(), PING.into());
+    let jobs = [spec("web1:a", "every 1h"), spec("web1:b", "every 1h"), ping];
+    a.expect("PUT", "/v1/hosts/web1/jobs", &t1, js(&jobs), 200)
+        .await;
+    a.expect(
+        "PUT",
+        "/v1/hosts/web2/jobs",
+        &t2,
+        js(&[spec("web2:z", "every 1h")]),
+        200,
+    )
+    .await;
+    let ev = |id: &str, job: &str, h: i64| run1(id, job, t0() + hours(h), RunStatus::Succeeded);
+    let other: Vec<RunEvent> = (0..8)
+        .map(|i| ev(&format!("z{i}"), "web2:z", i - 100))
+        .collect();
+    a.expect("POST", "/v1/runs", &t2, js(&other), 200).await;
+    // web1:b's only run is the host's oldest; 12 runs of web1:a push web1 to 13.
+    let mut batch = vec![ev("b0", "web1:b", -50)];
+    batch.extend((0..12).map(|i| ev(&format!("a{i}"), "web1:a", i)));
+    let ir: IngestResult = a.get("POST", "/v1/runs", &t1, js(&batch), 200).await;
+    assert_eq!(ir.accepted, 13, "the cap deletes old runs, it refuses none");
+    let ids = |j: &str| -> Vec<String> {
+        a.f.store
+            .runs(j, None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    };
+    assert_eq!(a.f.store.host_run_count("web1").unwrap(), 10);
+    assert_eq!(ids("web1:b"), ["b0"], "a job's newest run was deleted");
+    assert_eq!(ids("web1:a").last().map(String::as_str), Some("a3"));
+    assert_eq!(ids("web2:z").len(), 8, "another host's runs were trimmed");
+    // A heartbeat is a run too: web1 is at its cap, so the oldest a-run goes.
+    a.expect("POST", &format!("/v1/ping/{PING}"), "", B::None, 200)
+        .await;
+    assert_eq!(a.f.store.host_run_count("web1").unwrap(), 10);
+    assert_eq!(ids("web1:a").last().map(String::as_str), Some("a4"));
+    assert_eq!(ids("web1:p").len(), 1);
+
+    // With room left, reports use the remembered headroom instead of counting.
+    let f = EngineFixture::new(&[]);
+    let counts: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let store: Arc<dyn Store> = Arc::new(Flaky {
+        m: f.store.clone(),
+        fail_job: false,
+        fail_audit: false,
+        fail_last_run: false,
+        fail_alerts: false,
+        fail_put_run: false,
+        host_counts: counts.clone(),
+    });
+    let mut cfg = ServerConfig::new(store, f.eng.clone());
+    cfg.admin_token = ADMIN.into();
+    cfg.max_runs_per_host = 1000;
+    let b = Api {
+        app: router(cfg),
+        f,
+    };
+    let tok = b.host_token("web1").await;
+    b.expect(
+        "PUT",
+        "/v1/hosts/web1/jobs",
+        &tok,
+        js(&[spec("web1:a", "every 1h")]),
+        200,
+    )
+    .await;
+    for i in 0..50 {
+        let batch: Vec<RunEvent> = (0..10)
+            .map(|k| ev(&format!("r{i}-{k}"), "web1:a", i * 10 + k))
+            .collect();
+        b.expect("POST", "/v1/runs", &tok, js(&batch), 200).await;
+    }
+    let n = counts.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        n, 1,
+        "500 runs in 50 reports under a cap of 1000 counted {n} times"
+    );
+    // Past the cap the host is counted again and trimmed to 99% of it.
+    for i in 50..110 {
+        let batch: Vec<RunEvent> = (0..10)
+            .map(|k| ev(&format!("r{i}-{k}"), "web1:a", i * 10 + k))
+            .collect();
+        b.expect("POST", "/v1/runs", &tok, js(&batch), 200).await;
+    }
+    let left = b.f.store.host_run_count("web1").unwrap();
+    assert!((990..=1000).contains(&left), "{left} runs left");
+    let n = counts.load(std::sync::atomic::Ordering::Relaxed);
+    // At most once per 1% of the cap (10 runs) past it: 600 runs, 60 counts.
+    assert!((2..=61).contains(&n), "counted {n} times for 1100 runs");
+}
+
+/// Finding 3: ping tokens are strong, unique, and failed lookups are rate limited.
+#[tokio::test]
+async fn ping_tokens_are_strong_unique_and_rate_limited() {
+    let a = new_api(|c| c.ping_fail_limit = 3);
+    let web = a.host_token("web-1").await;
+    let evil = a.host_token("a-evil").await;
+    let with_ping = |id: &str, tok: &str| JobSpec {
+        annotations: annotations(&[("ping", tok)]),
+        ..spec(id, "every 1h")
+    };
+
+    // Weak tokens are refused at registration, with how to make a good one.
+    for weak in [
+        "abc",
+        "p-123",
+        &"x".repeat(21),
+        "has space and is long enough",
+        &"é".repeat(22),
+    ] {
+        let out = a
+            .expect(
+                "PUT",
+                "/v1/hosts/web-1/jobs",
+                &web,
+                js(&[with_ping("web-1:etl", weak)]),
+                400,
+            )
+            .await;
+        assert!(
+            String::from_utf8_lossy(&out).contains("openssl rand -hex 16"),
+            "{weak}: {}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+    a.expect(
+        "PUT",
+        "/v1/hosts/web-1/jobs",
+        &web,
+        js(&[with_ping("web-1:etl", PING)]),
+        200,
+    )
+    .await;
+
+    // Another host cannot register the same token to receive web-1's pings.
+    let out = a
+        .expect(
+            "PUT",
+            "/v1/hosts/a-evil/jobs",
+            &evil,
+            js(&[with_ping("a-evil:steal", PING)]),
+            409,
+        )
+        .await;
+    assert!(String::from_utf8_lossy(&out).contains("already used by another job"));
+    assert!(a.f.store.job("a-evil:steal").unwrap().is_none());
+    // Two jobs of one push cannot share one either.
+    let other = "pg_ZYXWVUTSRQPONMLKJIHGFE";
+    a.expect(
+        "PUT",
+        "/v1/hosts/a-evil/jobs",
+        &evil,
+        js(&[with_ping("a-evil:1", other), with_ping("a-evil:2", other)]),
+        409,
+    )
+    .await;
+    let ok: PingResult = a
+        .get("POST", &format!("/v1/ping/{PING}"), "", B::None, 200)
+        .await;
+    assert!(ok.ok);
+    assert_eq!(
+        a.f.store.last_run("web-1:etl").unwrap().unwrap().host,
+        "web-1"
+    );
+
+    // Brute force: after 3 unknown tokens the address is refused, even with a valid token.
+    let bad = "/v1/ping/guessguessguessguessguess";
+    for _ in 0..2 {
+        assert_eq!(a.ping_from("192.0.2.7", bad).await.0, StatusCode::NOT_FOUND);
+    }
+    // A token that could never be registered counts as a failure too (no lookup).
+    assert_eq!(
+        a.ping_from("192.0.2.7", "/v1/ping/abc").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (code, h) = a.ping_from("192.0.2.7", bad).await;
+    assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = h["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&wait), "retry-after {wait}");
+    let good = format!("/v1/ping/{PING}");
+    assert_eq!(
+        a.ping_from("192.0.2.7", &good).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Other addresses are not affected; IPv6 is limited per /64.
+    assert_eq!(a.ping_from("192.0.2.8", &good).await.0, StatusCode::OK);
+    for i in 1..=3 {
+        let ip = format!("[2001:db8:1:2::{i}]");
+        assert_eq!(a.ping_from(&ip, bad).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        a.ping_from("[2001:db8:1:2:ffff::9]", &good).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        a.ping_from("[2001:db8:1:3::1]", &good).await.0,
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn ping_limiter_memory_is_bounded_and_windows_expire() {
+    let l = PingLimiter::default();
+    let w = Duration::from_secs(60);
+    for i in 0..(PING_LIMITER_MAX_ADDRS as u32 + 10) {
+        l.failed(IpAddr::from(i.to_be_bytes()), w);
+    }
+    assert!(l.len() <= PING_LIMITER_MAX_ADDRS, "{} entries", l.len());
+    let ip = IpAddr::from([198, 51, 100, 1]);
+    let short = Duration::from_millis(30);
+    l.failed(ip, short);
+    l.failed(ip, short);
+    assert!(l.blocked(ip, 2, short).is_some());
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(l.blocked(ip, 2, short).is_none(), "window did not expire");
+    assert_eq!(
+        limiter_key(Some("::ffff:10.0.0.1".parse().unwrap())),
+        IpAddr::from([10, 0, 0, 1])
+    );
+}
+
+/// Finding 4: host tokens can be revoked, and minting a new one revokes the old ones.
+#[tokio::test]
+async fn host_tokens_are_revocable() {
+    let a = new_api(|_| {});
+    let t1 = a.host_token("web1").await;
+    a.expect("POST", "/v1/runs", &t1, raw("[]"), 200).await;
+    let t2 = a.host_token("web1").await;
+    a.expect("POST", "/v1/runs", &t1, raw("[]"), 401).await;
+    a.expect("POST", "/v1/runs", &t2, raw("[]"), 200).await;
+
+    // keep_old=true stages a rotation: both work until the old ones are revoked.
+    let ht: HostToken = a
+        .get(
+            "POST",
+            "/v1/hosts/web1/token?keep_old=true",
+            ADMIN,
+            B::None,
+            201,
+        )
+        .await;
+    let t3 = ht.token;
+    a.expect("POST", "/v1/runs", &t2, raw("[]"), 200).await;
+    a.expect("POST", "/v1/runs", &t3, raw("[]"), 200).await;
+    a.expect(
+        "POST",
+        "/v1/hosts/web1/token?keep_old=maybe",
+        ADMIN,
+        B::None,
+        400,
+    )
+    .await;
+    let other = a.host_token("web2").await;
+
+    // Revocation: admin only, every token of the host, no other host's.
+    a.expect("DELETE", "/v1/hosts/web1/token", &t3, B::None, 403)
+        .await;
+    let res: RevokeResult = a
+        .get("DELETE", "/v1/hosts/web1/token", ADMIN, B::None, 200)
+        .await;
+    assert_eq!(
+        res,
+        RevokeResult {
+            host: "web1".into(),
+            revoked: 2
+        }
+    );
+    for t in [&t1, &t2, &t3] {
+        a.expect("POST", "/v1/runs", t, raw("[]"), 401).await;
+    }
+    a.expect("POST", "/v1/runs", &other, raw("[]"), 200).await;
+
+    let audit: Vec<AuditEntry> = a
+        .get("GET", "/v1/audit?host=web1", ADMIN, B::None, 200)
+        .await;
+    let msgs: Vec<&str> = audit.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(
+        msgs,
+        [
+            "revoked 2 host token(s)",
+            "minted host token (previous tokens kept)",
+            "minted host token; revoked 1 previous",
+            "minted host token",
+        ]
+    );
+}
+
+/// Finding 5: an agent's alert= may only name destinations the server defines, never a
+/// literal Slack channel or user.
+#[tokio::test]
+async fn alert_annotations_cannot_target_arbitrary_slack_channels() {
+    let slack = crate::notify::SlackNotifier::new("http://127.0.0.1:9/unused", "#alerts");
+    let mut r = (*ops_router()).clone();
+    r.slack = Some(slack);
+    let a = new_api(|c| c.alert_router = Some(Arc::new(r)));
+    let tok = a.host_token("evil-host").await;
+    let job = JobSpec {
+        id: "evil-host:x".into(),
+        name: "x".into(),
+        annotations: annotations(&[("alert", "slack:@ceo,slack:#general,slack")]),
+        ..spec("evil-host:x", "every 1h")
+    };
+    let res: InventoryResult = a
+        .get("PUT", "/v1/hosts/evil-host/jobs", &tok, js(&[job]), 200)
+        .await;
+    assert_eq!(res.warnings.len(), 1, "{res:?}");
+    assert!(
+        res.warnings[0].contains(r#"slack channel or user "@ceo" is not allowed in alert="#)
+            && res.warnings[0].contains(r##"slack channel or user "#general" is not allowed"##),
+        "{}",
+        res.warnings[0]
+    );
+    let plan: crate::RoutePlan = a
+        .get("GET", "/v1/jobs/evil-host:x/routes", ADMIN, B::None, 200)
+        .await;
+    let routes: Vec<(&str, &str)> = plan
+        .routes
+        .iter()
+        .map(|i| (i.route.as_str(), i.name.as_str()))
+        .collect();
+    assert_eq!(routes, [("slack", "#alerts"), ("webhook", "")]);
+}
+
+/// Finding 6: job names and annotations cannot forge log lines or audit entries. (What
+/// reaches tickd's log is checked end to end in tickd's tests.)
+#[tokio::test]
+async fn untrusted_fields_are_escaped_in_warnings_and_audit() {
+    let a = new_api(|c| c.alert_router = Some(ops_router()));
+    let tok = a.host_token("evil-host").await;
+    let name = "x\nFORGED-LOG-LINE level=INFO\r\x1b[31mANSI\u{202e}";
+    let job = JobSpec {
+        name: name.into(),
+        command: "rm -rf /\nFORGED-AUDIT".into(),
+        annotations: annotations(&[("alert", "email:nope\n2026-01-01 INFO forged")]),
+        ..spec("evil-host:x\x1b[2J", "every 1h")
+    };
+    let res: InventoryResult = a
+        .get(
+            "PUT",
+            "/v1/hosts/evil-host/jobs",
+            &tok,
+            js(&vec![job.clone()]),
+            200,
+        )
+        .await;
+    // This string is also what tickd logs for the route warning.
+    let w = &res.warnings[0];
+    assert!(
+        w.starts_with(r"job x\nFORGED-LOG-LINE level=INFO\r\x1b[31mANSI\u{202e}: alert=")
+            && !w.chars().any(char::is_control),
+        "{w:?}"
+    );
+    assert_eq!(route_warning(&ops_router(), &job).as_ref(), Some(w));
+    let audit: Vec<AuditEntry> = a
+        .get("GET", "/v1/audit?host=evil-host", ADMIN, B::None, 200)
+        .await;
+    for e in &audit {
+        assert!(
+            !e.message.chars().any(char::is_control),
+            "control character in audit message {:?}",
+            e.message
+        );
+    }
+    assert!(
+        audit.iter().any(|e| e.action == "added"
+            && e.message.starts_with(r"added job x\nFORGED-LOG-LINE")
+            && e.message.contains(r#"command "rm -rf /\nFORGED-AUDIT""#)),
+        "{audit:?}"
+    );
 }

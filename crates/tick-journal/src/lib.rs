@@ -601,6 +601,73 @@ impl Pruner for Sqlite {
     }
 }
 
+impl Sqlite {
+    /// Keeps each crontab owner's runs within `budget` bytes of stored text (output tails,
+    /// reasons, assertions, plus a fixed cost per row), dropping that owner's oldest runs first.
+    /// `owner_of` maps a job ID to its owner (`None`: unknown, e.g. a job no longer loaded;
+    /// those share one budget). Root's runs are never dropped here. Root keeps the journal, so
+    /// without this one user's chatty jobs could fill /var past every quota (the files are
+    /// root's) and push everyone else's history out. Returns how many runs were dropped.
+    pub fn prune_owner_bytes(
+        &self,
+        budget: u64,
+        owner_of: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<usize, Error> {
+        if budget == 0 {
+            return Ok(0);
+        }
+        /// What a row costs beyond its text (ids, times, index entries).
+        const ROW: u64 = 200;
+        self.with(|c| {
+            let perr = |e: rusqlite::Error| msg(format!("journal: prune: {e}"));
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, job_id, length(CAST(stdout_tail AS BLOB)) + length(CAST(stderr_tail AS BLOB))
+                       + length(CAST(reason AS BLOB)) + length(CAST(assertions AS BLOB))
+                     FROM runs ORDER BY started DESC, id DESC",
+                )
+                .map_err(perr)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })
+                .map_err(perr)?;
+            let mut owners: HashMap<String, Option<String>> = HashMap::new();
+            let mut used: HashMap<Option<String>, u64> = HashMap::new();
+            let mut drop = Vec::new();
+            for row in rows {
+                let (id, job, n) = row.map_err(perr)?;
+                let owner = owners
+                    .entry(job)
+                    .or_insert_with_key(|j| owner_of(j))
+                    .clone();
+                if owner.as_deref() == Some("root") {
+                    continue;
+                }
+                let u = used.entry(owner).or_default();
+                *u += u64::try_from(n).unwrap_or(0) + ROW;
+                if *u > budget {
+                    drop.push(id);
+                }
+            }
+            drop_runs(c, &drop).map_err(perr)
+        })
+    }
+}
+
+/// Deletes the runs with these IDs, in batches; returns how many.
+fn drop_runs(c: &Connection, ids: &[String]) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for chunk in ids.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        n += c.execute(
+            &format!("DELETE FROM runs WHERE id IN ({marks})"),
+            params_from_iter(chunk.iter()),
+        )?;
+    }
+    Ok(n)
+}
+
 impl JobLister for Sqlite {
     fn jobs(&self) -> Result<Vec<JobSummary>, Error> {
         self.with(|c| {

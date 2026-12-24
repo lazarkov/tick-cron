@@ -594,3 +594,62 @@ fn execute_other_outcomes() {
         assert!(!format::status_name(s).is_empty());
     }
 }
+
+/// Another user's login shell, run by root for `tick doctor --job`, leads its own process
+/// group (its own session when doctor has a terminal, so it cannot open root's /dev/tty), and
+/// whatever it left running in the background is killed with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_users_shell_cannot_keep_roots_terminal_or_linger() {
+    let root = fs::read_to_string("/proc/self/status")
+        .is_ok_and(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")));
+    if !root
+        || tick_executor::proc::credential_for("nobody")
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    let report = d.path().join("report");
+    let shell = d.path().join("shell");
+    fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n\
+             set -- $(cut -d')' -f2 /proc/$$/stat)\n\
+             sleep 300 &\n\
+             echo \"pid=$$ pgid=$3 sid=$4 bg=$!\" > {}\n\
+             if sh -c ': </dev/tty' 2>/dev/null; then echo tty >> {0}; fi\n\
+             printf '\\n__TICK_ENV_BEGIN__\\nA=1\\n__TICK_ENV_END__\\n'\n",
+            report.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+    let acct = tick_executor::Account {
+        name: "nobody".into(),
+        home: "/".into(),
+    };
+    let env = login_shell_env_as(&Context::new(), &acct, &shell.to_string_lossy()).unwrap();
+    assert_eq!(env.get("A").map(String::as_str), Some("1"));
+    let got = fs::read_to_string(&report).unwrap();
+    let field = |k: &str| {
+        got.split_whitespace()
+            .find_map(|w| w.strip_prefix(&format!("{k}=")))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(field("pid"), field("pgid"), "{got}");
+    assert!(
+        !got.contains("tty"),
+        "the shell could open a terminal: {got}"
+    );
+    let bg = field("bg");
+    std::thread::sleep(Duration::from_millis(200));
+    let alive = fs::read_to_string(format!("/proc/{bg}/stat"))
+        .is_ok_and(|s| !s.split(") ").nth(1).unwrap_or("").starts_with('Z'));
+    assert!(!alive, "background process {bg} outlived the shell: {got}");
+}

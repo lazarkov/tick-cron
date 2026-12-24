@@ -73,6 +73,26 @@ pub struct Config {
     /// `-destinations`: the file, and the named destinations it defines.
     pub destinations_file: String,
     pub destinations: Destinations,
+    /// `-header-timeout`: time a client has to send a request's headers (also bounds idle
+    /// keep-alive connections).
+    pub header_timeout: Duration,
+    /// `-request-timeout`: time to read the body and answer one request.
+    pub request_timeout: Duration,
+    /// `-max-connections`: open client connections; more wait to be accepted.
+    pub max_connections: usize,
+    /// `-max-connections-per-ip`: open connections per client address (IPv6 per /64);
+    /// more are closed at once (`usize::MAX` when the flag is 0: unlimited).
+    pub max_connections_per_ip: usize,
+    /// `-run-retention`: runs older than this are deleted, except each job's newest
+    /// (`Duration::ZERO`: kept forever).
+    pub run_retention: Duration,
+    /// `-max-runs-per-job` (`usize::MAX` when the flag is 0: unlimited).
+    pub max_runs_per_job: usize,
+    /// `-max-runs-per-host`: runs kept per host namespace, oldest deleted first but never a
+    /// job's newest (`usize::MAX` when the flag is 0: unlimited).
+    pub max_runs_per_host: usize,
+    /// `-max-unregistered-jobs`: job IDs per host with runs but not in its inventory.
+    pub max_unregistered_jobs: usize,
 }
 
 /// A flag problem, or a request for help.
@@ -231,6 +251,54 @@ const FLAGS: &[Flag] = &[
         default: "",
         help: "TOML file of named alert destinations ([email.NAME], [pagerduty.NAME], [webhook.NAME], [slack.NAME]) for alert=KIND:NAME",
     },
+    Flag {
+        name: "header-timeout",
+        env: "TICKD_HEADER_TIMEOUT",
+        default: "10s",
+        help: "time a client has to send request headers; also closes idle keep-alive connections",
+    },
+    Flag {
+        name: "request-timeout",
+        env: "TICKD_REQUEST_TIMEOUT",
+        default: "60s",
+        help: "time to receive a request body and answer it (408 after that)",
+    },
+    Flag {
+        name: "max-connections",
+        env: "TICKD_MAX_CONNECTIONS",
+        default: "1024",
+        help: "open client connections at most; further clients wait to be accepted",
+    },
+    Flag {
+        name: "max-connections-per-ip",
+        env: "TICKD_MAX_CONNECTIONS_PER_IP",
+        default: "64",
+        help: "open connections per client address (IPv6: per /64); more are closed at once. Behind a reverse proxy every client has the proxy's address: raise this or set 0 and limit at the proxy; 0 means no limit",
+    },
+    Flag {
+        name: "run-retention",
+        env: "TICKD_RUN_RETENTION",
+        default: "2160h",
+        help: "delete runs older than this (checked hourly; each job's newest run is kept); 0 keeps them forever",
+    },
+    Flag {
+        name: "max-runs-per-job",
+        env: "TICKD_MAX_RUNS_PER_JOB",
+        default: "1000",
+        help: "runs kept per job, the oldest are deleted; 0 means no limit",
+    },
+    Flag {
+        name: "max-runs-per-host",
+        env: "TICKD_MAX_RUNS_PER_HOST",
+        default: "100000",
+        help: "runs kept per host (all its jobs); past it the oldest are deleted, down to 99%, never a job's newest; 0 means no limit",
+    },
+    Flag {
+        name: "max-unregistered-jobs",
+        env: "TICKD_MAX_UNREGISTERED_JOBS",
+        default: "100",
+        help: "job IDs per host that may have runs without being in its inventory (tick exec); runs for more are ignored",
+    },
 ];
 
 /// Secrets read only from the environment (or the file flag named next to them).
@@ -299,7 +367,11 @@ pub fn parse_config(
         .collect();
     // Environment durations that do not parse are ignored.
     for (i, f) in FLAGS.iter().enumerate() {
-        if matches!(f.name, "eval-interval" | "grace") && parse_go_duration(&vals[i]).is_err() {
+        if matches!(
+            f.name,
+            "eval-interval" | "grace" | "header-timeout" | "request-timeout" | "run-retention"
+        ) && parse_go_duration(&vals[i]).is_err()
+        {
             vals[i] = f.default.to_string();
         }
     }
@@ -359,6 +431,38 @@ pub fn parse_config(
     if !eval.is_positive() || !grace.is_positive() {
         return Err(invalid("-eval-interval and -grace must be positive".into()));
     }
+    let header_timeout = dur("header-timeout")?;
+    let request_timeout = dur("request-timeout")?;
+    if !header_timeout.is_positive() || !request_timeout.is_positive() {
+        return Err(invalid(
+            "-header-timeout and -request-timeout must be positive".into(),
+        ));
+    }
+    let run_retention = dur("run-retention")?;
+    if run_retention.is_negative() {
+        return Err(invalid("-run-retention must not be negative".into()));
+    }
+    let count = |name: &str, min: usize| -> Result<usize, ConfigError> {
+        let v = get(name);
+        v.parse::<usize>()
+            .ok()
+            .filter(|n| *n >= min)
+            .ok_or_else(|| invalid(format!("invalid value {v:?} for flag -{name}")))
+    };
+    let max_connections = count("max-connections", 1)?;
+    let max_runs_per_job = match count("max-runs-per-job", 0)? {
+        0 => usize::MAX,
+        n => n,
+    };
+    let max_runs_per_host = match count("max-runs-per-host", 0)? {
+        0 => usize::MAX,
+        n => n,
+    };
+    let max_connections_per_ip = match count("max-connections-per-ip", 0)? {
+        0 => usize::MAX,
+        n => n,
+    };
+    let max_unregistered_jobs = count("max-unregistered-jobs", 0)?;
     let max_body = get("max-body");
     let max_body_bytes: usize = max_body.parse().map_err(|e| {
         invalid(format!(
@@ -428,6 +532,14 @@ pub fn parse_config(
         pagerduty,
         destinations_file,
         destinations,
+        header_timeout: header_timeout.unsigned_abs(),
+        request_timeout: request_timeout.unsigned_abs(),
+        max_connections,
+        max_connections_per_ip,
+        run_retention: run_retention.unsigned_abs(),
+        max_runs_per_job,
+        max_runs_per_host,
+        max_unregistered_jobs,
     };
     if c.alert_default.is_empty() {
         let mut routes = Vec::new();

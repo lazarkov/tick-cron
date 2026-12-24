@@ -450,15 +450,19 @@ enum Target<'a> {
 /// Picks destinations per job from the `alert` annotation, else `default`.
 ///
 /// Route syntax (comma-separated): `webhook`, `slack` (default channel), `slack:#chan` (or
-/// `slack:@user`), `email`, `pagerduty`, `none`, and `email:NAME`, `pagerduty:NAME`,
+/// `slack:@user`, default route only, see below), `email`, `pagerduty`, `none`, and `email:NAME`, `pagerduty:NAME`,
 /// `webhook:NAME`, `slack:NAME` for destinations named in the `-destinations` file. URLs,
 /// recipients and routing keys are configured server-side only, so agents cannot point tickd
 /// at arbitrary URLs or addresses. A route that names an unknown or unconfigured destination
 /// is rejected (and audited when the inventory is pushed); the job's other routes still
 /// apply and the default route is added, so the alert is not lost.
 ///
-/// For compatibility, `slack:X` with X not starting with `#` or `@` is a channel literal as
-/// long as the file names no Slack destinations; once it does, X must be one of them.
+/// Literal Slack targets (`slack:#chan`, `slack:@user`, and `slack:X` for X not a named
+/// destination) are accepted only from the operator, i.e. in the server's default route
+/// (`-alert-default`). In a job's `alert=` annotation, which the host's agent supplies, they
+/// are rejected (and the default route applies), so a host token cannot post alerts with
+/// its own text to channels or people of its choosing: name a `[slack.NAME]` destination
+/// in the `-destinations` file instead.
 #[derive(Clone, Default)]
 pub struct Router {
     /// None: `webhook` routes fail.
@@ -507,7 +511,9 @@ impl Router {
         }
     }
 
-    fn target(&self, route: &str) -> Result<(Target<'_>, RouteInfo), String> {
+    /// Resolves one route. `operator` is false for routes from a job's `alert=` annotation,
+    /// which may only name configured destinations, never a literal Slack channel or user.
+    fn target(&self, route: &str, operator: bool) -> Result<(Target<'_>, RouteInfo), String> {
         let (kind, arg) = route.split_once(':').unwrap_or((route, ""));
         let info = |name: &str, description: String| RouteInfo {
             route: route.into(),
@@ -539,6 +545,18 @@ impl Router {
                     info("", "the default PagerDuty service".into()),
                 )),
             },
+            ("slack", ch)
+                if !operator
+                    && !ch.is_empty()
+                    && (ch.starts_with(['#', '@'])
+                        || !self.named.keys().any(|k| k.starts_with("slack:"))) =>
+            {
+                Err(format!(
+                    "slack channel or user {} is not allowed in alert= (only the server's -alert-default may name one; define it as [slack.NAME] in -destinations and use slack:NAME; {})",
+                    crate::duration::go_quote(ch),
+                    self.names_of("slack")
+                ))
+            }
             ("slack", ch) => {
                 let named_slack = self.named.keys().any(|k| k.starts_with("slack:"));
                 let literal = ch.is_empty() || ch.starts_with(['#', '@']) || !named_slack;
@@ -580,6 +598,7 @@ impl Router {
     fn resolve_into<'a>(
         &'a self,
         spec: &str,
+        operator: bool,
         out: &mut Vec<(Target<'a>, RouteInfo)>,
         rejected: &mut Vec<String>,
     ) {
@@ -587,7 +606,7 @@ impl Router {
             if out.iter().any(|(_, i)| i.route == route) {
                 continue;
             }
-            match self.target(&route) {
+            match self.target(&route, operator) {
                 Ok(t) => out.push(t),
                 Err(e) => rejected.push(format!("route {route}: {e}")),
             }
@@ -603,15 +622,14 @@ impl Router {
             default: self.default.clone(),
             ..Default::default()
         };
-        self.resolve_into(
-            annotation.as_deref().unwrap_or(&self.default),
-            &mut out,
-            &mut plan.rejected,
-        );
+        match &annotation {
+            Some(a) => self.resolve_into(a, false, &mut out, &mut plan.rejected),
+            None => self.resolve_into(&self.default, true, &mut out, &mut plan.rejected),
+        }
         if annotation.is_some() && !plan.rejected.is_empty() {
             plan.fallback = true;
             let mut ignored = Vec::new();
-            self.resolve_into(&self.default, &mut out, &mut ignored);
+            self.resolve_into(&self.default, true, &mut out, &mut ignored);
         }
         plan.annotation = annotation;
         plan.routes = out.iter().map(|(_, i)| i.clone()).collect();
@@ -626,7 +644,7 @@ impl Router {
     /// The problems with a route spec such as the default route ("" problems = valid).
     pub fn check(&self, spec: &str) -> Vec<String> {
         let mut rejected = Vec::new();
-        self.resolve_into(spec, &mut Vec::new(), &mut rejected);
+        self.resolve_into(spec, true, &mut Vec::new(), &mut rejected);
         rejected
     }
 
@@ -642,7 +660,7 @@ impl Router {
             .map(String::from)
             .chain(self.named.keys().cloned())
         {
-            if let Ok((_, info)) = self.target(&route) {
+            if let Ok((_, info)) = self.target(&route, true) {
                 list.destinations.push(info);
             }
         }
@@ -652,7 +670,7 @@ impl Router {
     async fn deliver(&self, n: &Notification) -> Result<(), NotifyError> {
         let (targets, plan) = self.resolve(&n.job);
         if !plan.rejected.is_empty() {
-            tracing::warn!(job = %n.job.id, rejected = %plan.rejected.join("; "), default = %self.default, "alert routes rejected; using the default route");
+            tracing::warn!(job = %crate::log_safe(&n.job.id), rejected = %crate::log_safe(&plan.rejected.join("; ")), default = %self.default, "alert routes rejected; using the default route");
         }
         let mut errs = Vec::new();
         if targets.is_empty() {
@@ -709,7 +727,7 @@ impl AsyncNotifier {
                     r = next.notify(&n) => r,
                 };
                 if let Err(e) = res {
-                    tracing::error!(job = %n.job.id, kind = crate::kind_str(n.alert.kind), event = ?n.event, err = %e, "alert delivery failed");
+                    tracing::error!(job = %crate::log_safe(&n.job.id), kind = crate::kind_str(n.alert.kind), event = ?n.event, err = %crate::log_safe(&e.to_string()), "alert delivery failed");
                 }
             }
         });

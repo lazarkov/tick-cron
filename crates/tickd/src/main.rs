@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod http;
 
 use config::{Config, ConfigError, parse_config};
 use std::collections::BTreeMap;
@@ -26,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Alert notifications buffered for delivery.
 const NOTIFY_QUEUE: usize = 1024;
+/// How often runs older than `-run-retention` are deleted.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Why tickd stopped.
 #[derive(Debug, thiserror::Error)]
@@ -100,10 +103,14 @@ async fn serve(
             "no admin token configured: admin endpoints (queries, host tokens) are disabled"
         );
     }
+    let store_for_retention: Arc<dyn Store> = store.clone();
     let mut sc = ServerConfig::new(store, engine.clone());
     sc.admin_token = cfg.admin_token.clone();
     sc.max_body_bytes = cfg.max_body_bytes;
     sc.alert_router = Some(router.clone());
+    sc.max_runs_per_job = cfg.max_runs_per_job;
+    sc.max_runs_per_host = cfg.max_runs_per_host;
+    sc.max_unregistered_jobs = cfg.max_unregistered_jobs;
     let app = tick_controlplane::router(sc);
 
     let addr = listen_addr(&cfg.listen);
@@ -119,13 +126,21 @@ async fn serve(
 
     let stop_http = CancellationToken::new();
     let stop = stop_http.clone();
-    let mut server = tokio::spawn(async move {
-        axum::serve(ln, app)
-            .with_graceful_shutdown(async move { stop.cancelled().await })
-            .await
-    });
+    let limits = http::Limits {
+        header_timeout: cfg.header_timeout,
+        request_timeout: cfg.request_timeout,
+        max_connections: cfg.max_connections,
+        max_connections_per_ip: cfg.max_connections_per_ip,
+    };
+    let mut server = tokio::spawn(http::serve(ln, app, limits, stop));
     let stop_eval = CancellationToken::new();
     let eval = tokio::spawn(eval_loop(engine, cfg.eval_interval, stop_eval.clone()));
+    let retention = tokio::spawn(retention_loop(
+        store_for_retention,
+        cfg.run_retention,
+        RETENTION_INTERVAL,
+        stop_eval.clone(),
+    ));
 
     let mut result = Ok(());
     tokio::select! {
@@ -141,6 +156,7 @@ async fn serve(
     tracing::info!("tickd shutting down");
     stop_eval.cancel();
     let _ = eval.await;
+    let _ = retention.await;
     stop_http.cancel();
     let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
     if !server.is_finished()
@@ -292,7 +308,7 @@ fn warn_unroutable(router: &Router, store: &dyn Store) {
         Ok(jobs) => {
             for j in &jobs {
                 if let Some(msg) = tick_controlplane::server::route_warning(router, j) {
-                    tracing::warn!(host = %j.host, job = %j.id, "{msg}");
+                    tracing::warn!(host = %tick_controlplane::log_safe(&j.host), job = %tick_controlplane::log_safe(&j.id), "{msg}");
                 }
             }
         }
@@ -310,7 +326,40 @@ async fn eval_loop(e: Arc<Engine>, every: Duration, cancel: CancellationToken) {
                 if let Err(err) = e.evaluate(e.now(), &cancel).await
                     && !cancel.is_cancelled()
                 {
-                    tracing::error!(err = %err, "evaluate");
+                    tracing::error!(err = %tick_controlplane::log_safe(&err.to_string()), "evaluate");
+                }
+            }
+        }
+    }
+}
+
+/// Deletes runs older than `keep` (each job's newest run stays) now and every `every`.
+/// `keep == 0` keeps runs forever.
+async fn retention_loop(
+    store: Arc<dyn Store>,
+    keep: Duration,
+    every: Duration,
+    cancel: CancellationToken,
+) {
+    if keep.is_zero() {
+        return;
+    }
+    let mut t = tokio::time::interval(every);
+    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = t.tick() => {
+                let Ok(keep) = jiff::SignedDuration::try_from(keep) else { return };
+                let before = jiff::Timestamp::now()
+                    .checked_sub(keep)
+                    .unwrap_or(jiff::Timestamp::MIN);
+                let s = store.clone();
+                match tokio::task::spawn_blocking(move || s.delete_runs_before(before)).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(n)) => tracing::info!(deleted = n, before = %before, "run retention"),
+                    Ok(Err(e)) => tracing::error!(err = %e, "run retention"),
+                    Err(e) => tracing::error!(err = %e, "run retention"),
                 }
             }
         }

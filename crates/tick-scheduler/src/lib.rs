@@ -123,6 +123,10 @@ pub struct Scheduler {
     pub shutdown_grace: Duration,
     /// Reload checks run on the scheduler thread (see [`Watch`]); `None`: only [`Scheduler::reload`].
     pub watch: Option<Watch>,
+    /// Most runs in progress at once for one user other than root (0: no limit; default
+    /// [`DEFAULT_MAX_PER_USER`]). A run past it is recorded as skipped, so one user's crontab
+    /// cannot take every thread the daemon may create and stop everyone else's jobs.
+    pub max_per_user: usize,
 
     planner: Mutex<Option<Planner>>,
     reload_tx: Sender<Vec<Job>>,
@@ -145,11 +149,62 @@ pub struct Watch {
 /// crontab that fires every minute keeps its memory warm instead of paying to fault it back.
 pub const IDLE_SLEEP: Duration = Duration::from_secs(5 * 60);
 
+/// Default for [`Scheduler::max_per_user`].
+pub const DEFAULT_MAX_PER_USER: usize = 512;
+
 /// Most threads parked before a fire time (see `Clock::landing`).
 const MAX_STANDBY: usize = 64;
 
 /// A job run handed to a thread.
 type Task = Box<dyn FnOnce() + Send>;
+
+/// Runs in progress per user, for [`Scheduler::max_per_user`].
+#[derive(Clone, Default)]
+struct PerUser(Arc<Mutex<HashMap<Arc<str>, usize>>>);
+
+impl PerUser {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Arc<str>, usize>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Counts a run for `user` unless it already has `max` (0: no limit).
+    fn try_add(&self, user: &Arc<str>, max: usize) -> bool {
+        let mut m = self.lock();
+        let n = m.entry(user.clone()).or_default();
+        if max != 0 && *n >= max {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+
+    fn remove(&self, user: &str) {
+        let mut m = self.lock();
+        if let Some(n) = m.get_mut(user) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(user);
+            }
+        }
+    }
+}
+
+/// Ends a run's bookkeeping when dropped: after the run, when its thread panics, or when the
+/// thread could not be created at all.
+struct Running {
+    wg: WaitGroup,
+    users: PerUser,
+    user: Option<Arc<str>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(u) = &self.user {
+            self.users.remove(u);
+        }
+        self.wg.done();
+    }
+}
 
 /// Counts running job threads (Go's `sync.WaitGroup`).
 #[derive(Clone, Default)]
@@ -216,6 +271,7 @@ impl Scheduler {
             on_idle: None,
             shutdown_grace: Duration::ZERO,
             watch: None,
+            max_per_user: DEFAULT_MAX_PER_USER,
             planner: Mutex::new(None),
             reload_tx,
             reload_rx,
@@ -259,20 +315,54 @@ impl Scheduler {
 
         let job_ctx = Context::new();
         let wg = WaitGroup::default();
+        let users = PerUser::default();
+        // Users told about their limit since their count last dropped below it (one log line).
+        let warned: std::cell::RefCell<HashSet<Arc<str>>> = Default::default();
         // Threads started just before a fire time and parked here, so the fire itself does not
         // wait for thread creation (see `Clock::landing`). Dropped after each dispatch round,
         // which ends any thread that got no job.
         let standby: std::cell::RefCell<Option<Sender<Task>>> = std::cell::RefCell::new(None);
         let dispatch = |j: &Job, scheduled: Timestamp, note: &'static str| {
+            // Root's jobs are never limited: root can stop the daemon anyway.
+            let user: Option<Arc<str>> =
+                (&*j.spec.user != "root" && !j.spec.user.is_empty()).then(|| j.spec.user.clone());
+            if let Some(u) = &user {
+                if !users.try_add(u, self.max_per_user) {
+                    if warned.borrow_mut().insert(u.clone()) {
+                        self.logf(&format!(
+                            "scheduler: user {u} has {} runs in progress (the limit): skipping \
+                             its new runs until some finish",
+                            self.max_per_user
+                        ));
+                    }
+                    self.skip(
+                        &j.spec.job_id,
+                        scheduled,
+                        &host,
+                        format!(
+                            "skipped: user {u} already has {} runs in progress (tick run \
+                         --max-jobs-per-user)",
+                            self.max_per_user
+                        ),
+                    );
+                    return;
+                }
+                warned.borrow_mut().remove(u);
+            }
             wg.add();
-            let (wg, exec, record, spec, job_ctx) = (
-                wg.clone(),
+            let running = Running {
+                wg: wg.clone(),
+                users: users.clone(),
+                user,
+            };
+            let (exec, record, spec, job_ctx) = (
                 self.exec.clone(),
                 self.record.clone(),
                 j.spec.clone(),
                 job_ctx.clone(),
             );
             let task: Task = Box::new(move || {
+                let _running = running;
                 let mut r = exec.run(&job_ctx, &spec, scheduled);
                 if !note.is_empty() {
                     r.reason = if r.reason.is_empty() {
@@ -284,7 +374,6 @@ impl Scheduler {
                 if let Some(rec) = &record {
                     rec(r);
                 }
-                wg.done();
             });
             let task = match standby.borrow().as_ref() {
                 Some(tx) => match tx.try_send(task) {
@@ -293,7 +382,21 @@ impl Scheduler {
                 },
                 None => task,
             };
-            std::thread::spawn(task);
+            // Never `thread::spawn`, which panics on this thread when the system refuses one
+            // more thread (a thread or pid limit) and so would end the daemon. The run fails
+            // instead; dropping the task ends its bookkeeping.
+            if let Err(e) = std::thread::Builder::new().spawn(task) {
+                self.logf(&format!(
+                    "scheduler: {}: cannot start a thread for the run: {e}",
+                    j.id
+                ));
+                self.skip(
+                    &j.spec.job_id,
+                    scheduled,
+                    &host,
+                    format!("failed: tick could not start a thread for the run: {e}"),
+                );
+            }
         };
 
         if self.run_reboot.as_ref().is_none_or(|f| f()) {
@@ -379,11 +482,15 @@ impl Scheduler {
                         let (tx, rx) = crossbeam_channel::bounded::<Task>(0);
                         for _ in 0..n {
                             let rx = rx.clone();
-                            std::thread::spawn(move || {
+                            // Best effort: without standby threads the fire creates its own.
+                            let parked = std::thread::Builder::new().spawn(move || {
                                 if let Ok(task) = rx.recv() {
                                     task();
                                 }
                             });
+                            if parked.is_err() {
+                                break;
+                            }
                         }
                         *standby.borrow_mut() = Some(tx);
                     }
@@ -491,6 +598,33 @@ impl Scheduler {
             job_ctx.cancel();
             wg.wait(None);
         }
+    }
+
+    /// Records a run of `job_id` that did not start, with `reason`: skipped, or failed when
+    /// `reason` starts with "failed:".
+    fn skip(&self, job_id: &str, scheduled: Timestamp, host: &str, reason: String) {
+        let Some(rec) = &self.record else { return };
+        let now = Timestamp::now();
+        let failed = reason.starts_with("failed:");
+        rec(Run {
+            id: tick_executor::new_run_id(now),
+            job_id: job_id.to_string(),
+            host: host.to_string(),
+            scheduled: Some(scheduled),
+            started: now,
+            finished: Some(now),
+            status: if failed {
+                RunStatus::Failed
+            } else {
+                RunStatus::Skipped
+            },
+            exit_code: if failed { -1 } else { 0 },
+            attempt: if failed { 1 } else { 0 },
+            reason: reason.trim_start_matches("failed: ").to_string(),
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            assertions: vec![],
+        });
     }
 
     fn handle_missed(&self, m: &Missed, now: Timestamp, host: &str) {

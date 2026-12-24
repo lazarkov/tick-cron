@@ -574,3 +574,77 @@ fn root_state_lives_in_var_lib_and_private_dirs_are_checked() {
     drop(Sqlite::open(&j).unwrap());
     assert_eq!(std::fs::metadata(&j).unwrap().mode() & 0o777, 0o600);
 }
+
+/// One user's chatty jobs are held to that user's byte budget, oldest runs first; another
+/// user's and root's history is untouched.
+#[test]
+fn one_owner_cannot_fill_the_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Sqlite::open(&d.path().join("j.db")).unwrap();
+    let t0 = Timestamp::from_second(1_000_000).unwrap();
+    let mut runs = Vec::new();
+    for i in 0..40 {
+        for job in ["flood-a", "flood-b"] {
+            let mut r = tick_executor_free_run(job, i);
+            r.started = t0 + (i as i64).seconds();
+            r.stdout_tail = "x".repeat(10_000);
+            runs.push(r);
+        }
+    }
+    for (job, n) in [("bob-job", 5), ("root-job", 5)] {
+        for i in 0..n {
+            let mut r = tick_executor_free_run(job, i);
+            r.started = t0 + (i as i64).seconds();
+            r.stdout_tail = "y".repeat(10_000);
+            runs.push(r);
+        }
+    }
+    s.put_many(&runs).unwrap();
+    let owner = |j: &str| {
+        Some(
+            match j {
+                "bob-job" => "bob",
+                "root-job" => "root",
+                _ => "mallory",
+            }
+            .to_string(),
+        )
+    };
+    // 100 kB for each user: mallory keeps about 10 of her 80 runs, the newest ones.
+    let dropped = s.prune_owner_bytes(100_000, &owner).unwrap();
+    assert!((68..=72).contains(&dropped), "dropped {dropped}");
+    let count = |job: &str| {
+        s.runs(&Query {
+            job_id: job.into(),
+            limit: 1000,
+            ..Query::default()
+        })
+        .unwrap()
+    };
+    assert_eq!(count("bob-job").len(), 5);
+    assert_eq!(count("root-job").len(), 5);
+    let left = count("flood-a");
+    assert!(
+        left.iter().all(|r| r.started >= t0 + 30.seconds()),
+        "oldest kept"
+    );
+    assert_eq!(s.prune_owner_bytes(0, &owner).unwrap(), 0, "0 turns it off");
+}
+
+fn tick_executor_free_run(job: &str, i: usize) -> Run {
+    Run {
+        id: format!("{job}-{i}"),
+        job_id: job.into(),
+        host: "h".into(),
+        scheduled: None,
+        started: Timestamp::UNIX_EPOCH,
+        finished: None,
+        status: RunStatus::Succeeded,
+        exit_code: 0,
+        attempt: 1,
+        reason: String::new(),
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        assertions: vec![],
+    }
+}

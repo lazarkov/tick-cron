@@ -17,8 +17,13 @@ pub const DEFAULT_JUMP_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_BACKWARD_RESET: Duration = Duration::from_secs(3 * 3600);
 /// On-time fires dispatched per job per step; extra ones are reported missed.
 pub const DEFAULT_MAX_BURST: usize = 60;
-/// Fire times counted per step before giving up counting.
-const MAX_COUNT: usize = 100_000;
+/// Fire times counted per job per step before giving up counting (the record then says "at
+/// least"). Counting walks the schedule one fire at a time on the scheduler's thread, so it is
+/// kept small: after a day's downtime an every-second job has 86,400 missed fires.
+const MAX_COUNT: usize = 1000;
+/// Fire times counted per step over all jobs: past it, the remaining jobs are not counted
+/// (their records say "at least"), so a crontab of many dense jobs cannot stall the step.
+const MAX_STEP_COUNT: usize = 200_000;
 
 /// One fire to dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +186,7 @@ impl Planner {
         let mut missed = Vec::new();
         let threshold = self.jump_threshold();
         let burst = self.max_burst();
+        let mut budget = MAX_STEP_COUNT;
         for (index, j) in self.jobs.iter_mut().enumerate() {
             let Some(s) = j.job.schedule.clone() else {
                 continue;
@@ -200,15 +206,31 @@ impl Planner {
             };
             let mut f = j.next;
             let mut n = 0;
+            let limit = MAX_COUNT.min(budget).max(1);
+            let mut limited = false;
             while let Some(fire) = f.filter(|t| *t <= now) {
                 n += 1;
-                if n > MAX_COUNT {
-                    m.truncated = true;
-                    // The rest are not counted, but the record and a catch-up run must still
-                    // name the latest missed time (and a restart must resume after it).
+                if limited && n > 2 * limit {
+                    // Even the recent window is too dense to walk: stop for good.
                     m.last = latest_fire(&*s, fire, now);
                     f = s.next(now);
                     break;
+                }
+                if !limited && n > limit {
+                    limited = true;
+                    m.truncated = true;
+                    // The rest are not counted, up to the fires recent enough to run on time:
+                    // the record and a catch-up run must still name the latest missed time
+                    // (and a restart must resume after it), and the fire due now still runs.
+                    let cut = go::add_nanos(now, -threshold);
+                    if fire <= cut {
+                        if m.count == 0 {
+                            m.first = fire;
+                        }
+                        m.last = latest_fire(&*s, fire, cut);
+                        f = s.next(cut);
+                        continue;
+                    }
                 }
                 if fire > self.started && go::nanos_between(fire, now) <= threshold {
                     on_time.push(fire);
@@ -226,6 +248,7 @@ impl Planner {
                 }
                 f = nf;
             }
+            budget = budget.saturating_sub(n);
             j.next = f;
             if on_time.len() > burst {
                 let extra: Vec<Timestamp> = on_time.drain(..on_time.len() - burst).collect();

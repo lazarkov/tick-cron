@@ -453,7 +453,7 @@ impl Mailer {
     /// Whether a run of `s` may be mailed at all (so its interleaved output is worth keeping):
     /// not `mail=never`, and `MAILTO` names someone.
     pub fn wants(&self, s: &Spec) -> bool {
-        if s.mail == MailWhen::Never {
+        if s.mail == MailWhen::Never || !self.mta_installed() {
             return false;
         }
         let empty = BTreeMap::new();
@@ -472,6 +472,14 @@ impl Mailer {
         match compose(s, r, host, both) {
             Err(e) => self.report(&s.job_id, e),
             Ok(None) => {}
+            // As cron: "No MTA installed, discarding output", once.
+            Ok(Some(_)) if !self.mta_installed() => self.report(
+                &s.job_id,
+                format!(
+                    "no MTA installed ({} not found), discarding output",
+                    self.sendmail.display()
+                ),
+            ),
             Ok(Some(msg)) => self.enqueue(Job {
                 job: s.job_id.clone(),
                 env: s.env.clone(),
@@ -568,6 +576,12 @@ impl Mailer {
     }
 
     /// Logs `e` the first time it is seen.
+    /// Whether the sendmail program is there, checked on each run as cron does, so installing
+    /// an MTA later needs no restart. A bare name (found on PATH when run) counts as present.
+    fn mta_installed(&self) -> bool {
+        !self.sendmail.is_absolute() || self.sendmail.exists()
+    }
+
     fn report(&self, job: &str, e: String) {
         report_to(self.log.as_ref(), &self.reported, job, e);
     }

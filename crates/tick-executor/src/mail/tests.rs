@@ -404,10 +404,21 @@ fn e2e_missing_sendmail_is_logged_once_and_never_fails_the_job() {
     }
     let logs = logs.lock().unwrap();
     assert_eq!(logs.len(), 1, "{logs:?}");
+    // As cron's "No MTA installed, discarding output".
     assert!(
-        logs[0].starts_with("backup: mail: fork/exec ") && logs[0].contains("no such file"),
+        logs[0].starts_with("backup: ") && logs[0].contains("no MTA installed"),
         "{logs:?}"
     );
+}
+
+/// With no sendmail installed the output is not kept for a mail that cannot go out.
+#[test]
+fn no_mta_keeps_no_output_for_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _h) = job("echo x", &[]);
+    assert!(!Mailer::new(dir.path().join("no-sendmail"), None).wants(&s));
+    // A bare name is looked up on PATH when it runs, so it counts as present.
+    assert!(Mailer::new("sendmail", None).wants(&s));
 }
 
 #[test]
@@ -493,7 +504,7 @@ fn e2e_mail_interleaves_stdout_and_stderr_like_cron() {
 
 #[test]
 fn interleaved_output_is_kept_only_for_runs_that_mail() {
-    let m = Mailer::new("/nonexistent", None);
+    let m = Mailer::new("/bin/sh", None); // any program that exists
     let (mut s, _h) = job("echo x", &[]);
     assert!(m.wants(&s));
     s.mail = MailWhen::Failure;

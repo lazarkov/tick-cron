@@ -4,7 +4,8 @@
 //! std runs `pre_exec` closures only after its own uid switch and directory change, so the whole
 //! switch happens in a `pre_exec` closure: `setgroups`, then `setgid`, then `setuid`, then
 //! `chdir` (so the directory is entered with the user's rights, not root's). std has no
-//! `setsid` either: [`new_session`] adds it.
+//! `setsid` either: [`new_session`] adds it when tick has a terminal, and [`set_exec_context`] the job's SELinux context
+//! (libselinux's `setexeccon` is not async-signal-safe).
 //!
 //! Safety of the closures: they run in the forked child, where only async-signal-safe
 //! operations are allowed. They allocate nothing (the group list and the directory are
@@ -50,9 +51,52 @@ pub fn drop_privileges(cmd: &mut Command, cred: &Credential, dir: Option<&Path>)
     }
 }
 
-/// Makes `cmd`'s child start a new session: it leads its own process group (pgid = pid) and
-/// has no controlling terminal.
+/// Makes `cmd`'s child exec in the SELinux context `context` (raw form): libselinux's
+/// `setexeccon`, without libselinux, which may allocate and is not async-signal-safe. The
+/// closure opens `/proc/self/attr/exec` (in the forked child the only thread is the process
+/// itself), writes the context with its NUL as libselinux does, and closes it: three raw
+/// syscalls on a path and a string prepared before fork. Register it before
+/// [`drop_privileges`]: writing the attribute needs the root identity cron writes it with.
+/// The kernel keeps it across setuid and applies it to the next execve only. With
+/// `required` (SELinux enforcing) a failure fails the start; otherwise it is ignored.
+#[cfg(target_os = "linux")]
+pub fn set_exec_context(cmd: &mut Command, context: CString, required: bool) {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    const ATTR: &std::ffi::CStr = c"/proc/self/attr/exec";
+    // SAFETY: see above; open, write and close are async-signal-safe, the path is a static
+    // C string (nix passes a `CStr` through without copying) and `context` was converted
+    // before fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let set = || -> nix::Result<()> {
+                let fd = open(ATTR, OFlag::O_WRONLY | OFlag::O_CLOEXEC, Mode::empty())?;
+                let b = context.as_bytes_with_nul();
+                if nix::unistd::write(&fd, b)? != b.len() {
+                    return Err(nix::errno::Errno::EIO);
+                }
+                Ok(()) // the descriptor closes on drop
+            };
+            match set() {
+                Err(e) if required => Err(e.into()),
+                _ => Ok(()),
+            }
+        });
+    }
+}
+
+/// Makes `cmd`'s child lead its own process group (pgid = pid), so a timeout's kill reaches
+/// all of it and nothing it does signals tick's group. When tick has a controlling terminal
+/// (started from a shell) the child starts a new session instead, which also detaches it from
+/// that terminal, as cron's jobs are. A daemon has no terminal to detach from, and there the
+/// plain process group lets std start the job with `posix_spawn` rather than forking all of
+/// tick: a `pre_exec` closure forces a fork, which with hundreds of jobs running costs twice
+/// the CPU and start latency of a burst.
 pub fn new_session(cmd: &mut Command) {
+    if !has_controlling_terminal() {
+        cmd.process_group(0);
+        return;
+    }
     // SAFETY: setsid is async-signal-safe and touches no memory.
     unsafe {
         cmd.pre_exec(|| {
@@ -60,6 +104,19 @@ pub fn new_session(cmd: &mut Command) {
             Ok(())
         });
     }
+}
+
+/// Whether this process has a controlling terminal (checked once): `/dev/tty` opens only then.
+pub(crate) fn has_controlling_terminal() -> bool {
+    static TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TTY.get_or_init(|| {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOCTTY)
+            .open("/dev/tty")
+            .is_ok()
+    })
 }
 
 /// Makes the open descriptor `fd` the child's descriptor `target`, inherited across exec (the

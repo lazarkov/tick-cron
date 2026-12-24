@@ -92,8 +92,8 @@ message; expired accounts are already refused by tick's own `/etc/shadow` check,
 without PAM), credentials, and a session around the job, so `pam_loginuid` sets the job's
 loginuid, `pam_limits` applies `/etc/security/limits.conf`, and `pam_env` the environment.
 Jobs that run as tick's own user (root's, under `tick.service`) do not switch users and do not
-go through PAM. SELinux contexts
-(`pam_selinux`) are not supported.
+go through PAM. The Debian package is built without SELinux support (see
+[SELinux on RHEL](#selinux-on-rhel) for what the `selinux` feature does).
 
 With the `cron` package installed, its `/etc/pam.d/cron` is used and never touched. Without
 it there is no `/etc/pam.d/cron`, and jobs would get PAM's `other` stack (no loginuid, no
@@ -181,7 +181,8 @@ RPM_PLATFORM=linux/amd64 scripts/build-rpm.sh # x86_64 under full emulation (muc
 `RPM_ARCH` cross-compiles in the native container. Rocky has no cross gcc with a foreign
 glibc, so the build uses the distribution's `clang` and `lld` against a sysroot of the target
 architecture's own Rocky 9 packages (`glibc`, `glibc-devel`, `kernel-headers`, `libxcrypt`,
-`libgcc`, gcc's runtime objects and, with PAM, `pam`/`pam-devel`), fetched with
+`libgcc`, gcc's runtime objects, with PAM `pam`/`pam-devel`, with SELinux `libselinux`,
+`libselinux-devel` and `pcre2`), fetched with
 `dnf download --forcearch` and unpacked with `rpm2cpio`, never installed. The binaries link
 against the same glibc 2.34 as a native build, and `rpmbuild --target` labels the packages.
 Unlike `DEB_ARCH`, nothing foreign is run, so no binfmt emulation is needed. An x86_64 build
@@ -190,7 +191,7 @@ sysroot download included.
 
 | package | contents |
 |---------|----------|
-| `tick`  | `/usr/bin/tick`, `/usr/bin/tick-crontab` (a link to `tick`), `/usr/lib/tick/tick-uplink` (and a `/usr/bin/tick-uplink` link); `tick.service`, `tick-shadow.service`, `tick-shadow.timer` (all **disabled**); `/etc/default/tick` (`%config(noreplace)`); `/var/lib/tick` (0700); `/usr/share/tick/pam.d/crond` (cronie's PAM stack, see below); docs under `/usr/share/doc/tick/` |
+| `tick`  | `/usr/bin/tick`, `/usr/bin/tick-crontab` (a link to `tick`), `/usr/lib/tick/tick-uplink` (and a `/usr/bin/tick-uplink` link); `tick.service`, `tick-shadow.service`, `tick-shadow.timer` (all **disabled**); `/etc/default/tick` (`%config(noreplace)`); `/var/lib/tick` (0700); `/usr/share/tick/pam.d/crond` (cronie's PAM stack, see below); with SELinux (the default build) `/usr/lib/tick/tick-crond` (a copy of `tick` for `tick.service`), the drop-in `tick.service.d/selinux.conf` that starts it, and the policy module `/usr/share/selinux/packages/tick/tick.pp` (see below); docs under `/usr/share/doc/tick/` |
 | `tickd` | `/usr/bin/tickd`; `tickd.service` (**disabled**); `/etc/default/tickd` (`%config(noreplace)`, mode 0600) |
 
 ```
@@ -200,8 +201,8 @@ sudo dnf install ./tickd-0.1.0-1.el9.x86_64.rpm   # only on the control-plane ho
 
 The configuration stays in `/etc/default/tick` (not `/etc/sysconfig`): the unit files are the
 same on every distribution. The package conflicts with nothing and requires nothing beyond
-glibc, `pam` (`libpam.so.0`), `shadow-utils` (to create the user) and systemd; it works with
-or without `cronie`.
+glibc, `pam` (`libpam.so.0`), `libselinux` and `policycoreutils` (`semodule`, `restorecon`),
+`shadow-utils` (to create the user) and systemd; it works with or without `cronie`.
 On install it:
 
 - creates the system user and group `tick-uplink` (`/sbin/nologin`, home `/nonexistent`, not
@@ -211,6 +212,8 @@ On install it:
   with every crontab in them;
 - installs cronie's PAM stack as `/etc/pam.d/crond` **only if neither `/etc/pam.d/crond` nor
   `/etc/pam.d/cron` exists** (see below);
+- installs the SELinux policy module `tick` (`semodule -X 200 -i`; it only labels
+  `/usr/lib/tick/tick-crond` `crond_exec_t`) and relabels that file (see below);
 - runs `%systemd_post`, which applies the presets: RHEL's leave the units disabled.
 
 #### PAM on RHEL
@@ -233,9 +236,10 @@ and cronie does not own it. With cronie installed, its file is used and never to
 `rpm -e tickd` likewise leaves the database in `/var/lib/private/tickd`.
 
 The RHEL layout, which `tick run` reads as root like crond does: `/etc/crontab`,
-`/etc/cron.d/*`, and user crontabs in `/var/spool/cron/<user>` (mode 0600, owned by that user:
-tick skips a user crontab with another owner or any group or other permission bit, and a
-system crontab not owned by root or writable by group or others). Replace mode is
+`/etc/cron.d/*`, and user crontabs in `/var/spool/cron/<user>` (mode 0600, owned by root, as
+cronie's setuid `crontab` writes them, or by that user: tick skips a user crontab with another
+owner or any group or other permission bit, and a system crontab not owned by root or writable
+by group or others). Replace mode is
 `crond` instead of `cron`:
 
 ```
@@ -258,9 +262,79 @@ set-id bit at all. As a result:
 
 Do not `chmod u+s` `tick-crontab`: tick refuses to start setuid.
 
-SELinux: `tick.service` runs unconfined (`unconfined_service_t`), and so do its jobs, whereas
-cronie runs jobs in each user's SELinux context. On hosts that rely on cron's context
-transitions, stay with cronie and use `tick exec` / `tick shadow`.
+#### SELinux on RHEL
+
+The RPM is built with the `selinux` feature (`TICK_FEATURES=pam,selinux`, the default;
+`BuildRequires: libselinux-devel selinux-policy-devel`). With SELinux enabled, `tick run` (as
+root) gives every job the context cronie gives it, computed the way cronie's `security.c`
+does:
+
+| crontab | job context (targeted policy, from `crond_t`) |
+|---------|------------------------------------------------|
+| user crontab of root or an unconfined user (`__default__` mapping) | `unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023` |
+| user crontab of a user mapped to `user_u` (`semanage login -a -s user_u bob`) | `user_u:user_r:user_t:s0` |
+| user crontab of a user mapped to `staff_u` | `staff_u:staff_r:staff_t:s0-s0:c0.c1023` |
+| `/etc/crontab`, `/etc/cron.d/*`, whatever the user column | `system_u:system_r:system_cronjob_t:s0-s0:c0.c1023` |
+
+That is: a user crontab gets its owner's SELinux user and level (`getseuserbyname`) and that
+user's default context (`get_default_context_with_level`); a system crontab gets the default
+context for the agent's own SELinux user and role. `MLS_LEVEL=` in a crontab narrows the range,
+if the user's range contains it. The crontab file's own label must be an `entrypoint` for that
+context, as cronie checks (`security_compute_av`, class `file`): spool files are
+`user_cron_spool_t`, `/etc/crontab` and `/etc/cron.d` `system_cron_spool_t`; a file
+relabelled to anything else (`chcon -t tmp_t /var/spool/cron/bob`) is refused. tick reads the
+label from the descriptor it loaded the crontab from, and a relabel (`chcon`, `restorecon`)
+makes it reload the crontab. The job's `execve` transitions to the context (tick writes
+`/proc/self/attr/exec` in the forked child, before switching users; with PAM, in the PAM
+wrapper's child, so neither the wrapper nor the PAM modules change context).
+
+- **Enforcing**: a job whose context cannot be computed or is not authorized does not run;
+  the run is journaled as failed with the reason, e.g. `selinux: context
+  user_u:user_r:user_t:s0 may not run crontab "/var/spool/cron/bob": its file context
+  system_u:object_r:tmp_t:s0 is not an entrypoint for it`. (cronie logs the same refusal to
+  syslog and skips the crontab.)
+- **Permissive** (`setenforce 0`): the job runs, as under cronie without a context of its own
+  when it could not be authorized, and tick logs the problem once per job and message
+  (`... (SELinux is permissive: running it anyway)`).
+- **Disabled**, or a build without the feature: nothing changes.
+
+The policy gives job contexts (`/etc/selinux/targeted/contexts/default_contexts`) and allows
+the transitions only from cronie's own domain, `crond_t`. Started from `/usr/bin/tick`
+(`bin_t`), systemd runs tick in `unconfined_service_t`, from which no job context exists and
+every job would be refused. So the package:
+
+- installs `/usr/lib/tick/tick-crond`, a copy of `/usr/bin/tick` (a copy: a hard link would
+  share its label), and a policy module `tick` (`packaging/selinux/`, no rules, one file
+  context) that labels it `crond_exec_t`, cronie's type. systemd then starts it in `crond_t`
+  (on RHEL 9's policy an unconfined domain: the journal, locks, mail and the uplink need no
+  rules of their own);
+- ships `tick.service.d/selinux.conf`, which makes `tick.service` start that copy;
+- keeps `/usr/bin/tick` `bin_t`: confined users (`user_t`, `staff_t`) may not execute
+  `crond_exec_t` files, and must still be able to run `tick exec`, `tick logs` and the rest.
+
+`tick run` logs its context when it starts (`selinux: enforcing; jobs run in their cron
+contexts (agent system_u:system_r:crond_t:s0-s0:c0.c1023)`), and warns when it is not
+`crond_t`. To run a self-built binary the same way, label it like the package does:
+
+```
+sudo semanage fcontext -a -t crond_exec_t /usr/local/lib/tick/tick-crond
+sudo restorecon -v /usr/local/lib/tick/tick-crond
+```
+
+and start that path from the unit (an `ExecStart=` drop-in, as above). `ps -eZ | grep tick`
+should show `crond_t`. `scripts/selinux-e2e.sh` runs cronie and tick one after the other on the
+same crontabs in an enforcing VM and compares every job's context; it also checks the
+relabelled-crontab refusal and the permissive behaviour.
+
+Not covered: `expect.file` checks for another user's job run as that user but in the agent's
+context, not the job's (cronie has no such check).
+
+Building it yourself: `cargo build --release -p tick-cli --features tick-cli/pam,tick-cli/selinux`
+(needs `libselinux-devel`). Without `selinux` the crate `tick-selinux` is a stub and nothing
+links libselinux. `cargo test` with the feature, as root on an enforcing host, fails the
+tick-cli tests that run crontabs from `/tmp`: their files are `user_tmp_t`, no entrypoint for
+any cron context, so tick refuses them exactly as cronie would. Run those tests without the
+feature, or permissive.
 
 ## From source
 

@@ -15,7 +15,7 @@
 //! - **PAM** (`pam-session`, feature `pam`, Linux): session modules change the calling process
 //!   (`pam_limits` its rlimits, `pam_loginuid` its loginuid, `pam_keyinit` its keyring), so as in
 //!   cron a per-job process opens the session as root, forks the job as the user, waits, and
-//!   closes the session (see `pam` below).
+//!   closes the session (see `pam` below). With SELinux it also sets the job's exec context.
 //!
 //! The `tick` binary calls [`dispatch`] first thing, which also marks the executable as one
 //! that serves these modes; in any other program (the crates' test binaries) there is no
@@ -336,7 +336,13 @@ fn drain(p: &mut Option<std::fs::File>, b: &mut Vec<u8>, cap: usize) {
 /// SIGKILL after the grace period ends both. A PAM refusal is reported on descriptor 3, a
 /// pipe the agent reads after the wrapper exits, and fails the run with that reason (it is
 /// not the job's exit status). It refuses to run unless started by real root (not set-id).
-/// SELinux contexts (`pam_selinux`, cronie's `get_security_context`) are not supported.
+///
+/// With SELinux (feature `selinux`) the agent decides the job's context before starting the
+/// wrapper and passes it as two more arguments, `CONTEXT REQUIRED` (`1` when enforcing): the
+/// wrapper sets it on the job's child only, right before its exec (`privdrop`), so the wrapper
+/// and the PAM modules keep the agent's context and only the job transitions. (cronie calls
+/// `setexeccon` in its job process between `pam_setcred` and `pam_open_session`, so a session
+/// module that execs a helper would run it in the job's context too.)
 #[cfg(all(feature = "pam", target_os = "linux"))]
 pub mod pam {
     use super::*;
@@ -444,7 +450,11 @@ pub mod pam {
     }
 
     /// The wrapper command for a job, and its pipes.
-    pub fn command(s: &crate::Spec, user: &str) -> std::io::Result<(Command, Prepared)> {
+    pub fn command(
+        s: &crate::Spec,
+        user: &str,
+        sel: &crate::selinux::Decision,
+    ) -> std::io::Result<(Command, Prepared)> {
         let empty = BTreeMap::new();
         let env_r = filled_pipe(&encode_env(s.env.as_deref().unwrap_or(&empty)))?;
         let (status, status_w) = std::io::pipe()?;
@@ -456,9 +466,11 @@ pub mod pam {
             .arg(user)
             .arg(&s.dir)
             .arg(&s.shell)
-            .arg(&s.command)
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+            .arg(&s.command);
+        if let Some(c) = &sel.context {
+            cmd.arg(c).arg(if sel.enforcing { "1" } else { "0" });
+        }
+        cmd.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
         crate::privdrop::pass_fd(&mut cmd, status_w.as_raw_fd(), STATUS_FD);
         crate::privdrop::pass_fd(&mut cmd, env_r.as_raw_fd(), ENV_FD);
         Ok((
@@ -506,7 +518,7 @@ pub mod pam {
         Ok(gs.into_iter().map(Gid::as_raw).collect())
     }
 
-    /// `pam-session SERVICE USER DIR SHELL COMMAND`.
+    /// `pam-session SERVICE USER DIR SHELL COMMAND [CONTEXT REQUIRED]`.
     pub fn session_main(args: &[String]) -> i32 {
         let mut status = crate::privdrop::take_fd(STATUS_FD);
         let report = |status: &mut Option<std::fs::File>, msg: &str| {
@@ -523,8 +535,18 @@ pub mod pam {
         if !root || set_id() {
             return report(&mut status, "pam-session: refused: not started by root");
         }
-        let [service, user, dir, shell, command] = args else {
+        let (fixed, sel) = args.split_at(args.len().min(5));
+        let [service, user, dir, shell, command] = fixed else {
             return report(&mut status, "pam-session: bad arguments");
+        };
+        let sel = match sel {
+            [] => crate::selinux::Decision::default(),
+            [c, req] if req == "0" || req == "1" => crate::selinux::Decision {
+                context: Some(c.clone()),
+                enforcing: req == "1",
+                warnings: Vec::new(),
+            },
+            _ => return report(&mut status, "pam-session: bad arguments"),
         };
         let Some(mut env) = read_env() else {
             return report(&mut status, "pam-session: bad job environment");
@@ -557,6 +579,9 @@ pub mod pam {
         merge_env(&mut env, tick_pam::split_env(pam.env_list()));
         let mut cmd = Command::new(shell);
         cmd.arg("-c").arg(command).env_clear().envs(&env);
+        if let Err(e) = proc::set_exec_context(&mut cmd, &sel) {
+            return report(&mut status, &e);
+        }
         match &cred {
             Some(c) => proc::apply_credential_in(&mut cmd, c, Path::new(dir)),
             None => {
@@ -567,10 +592,11 @@ pub mod pam {
             Ok(c) => c,
             Err(e) => {
                 drop(pam);
-                return report(
-                    &mut status,
-                    &format!("start: fork/exec {shell}: {}", proc::io_error(&e)),
-                );
+                let mut why = format!("start: fork/exec {shell}: {}", proc::io_error(&e));
+                if let Some(c) = &sel.context {
+                    why = format!("{why} (SELinux exec context {c})");
+                }
+                return report(&mut status, &why);
             }
         };
         if let Some(f) = status.as_mut() {

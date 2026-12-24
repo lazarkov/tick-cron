@@ -476,7 +476,7 @@ pub fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
 /// Makes this process reap the orphans of its jobs. On Linux it becomes a child subreaper
 /// (`PR_SET_CHILD_SUBREAPER`; PID 1 already is one), so a job's background processes that
 /// outlive it are reparented to tick rather than to init, and starts a thread that reaps the
-/// adopted ones once a second without touching the children tick waits for itself (see the
+/// adopted ones (once a second while it has children; it parks when it has none) without touching the children tick waits for itself (see the
 /// module docs). Elsewhere it does nothing. Calling it again does not start another thread.
 pub fn adopt_orphans() -> Result<(), String> {
     orphans::adopt()
@@ -495,8 +495,15 @@ pub(crate) mod orphans {
     static GATE: RwLock<()> = RwLock::new(());
     /// The pids of managed children not yet reaped.
     static MANAGED: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
-    /// How often the reaper looks for zombies.
+    /// How often the reaper looks for zombies while this process has children.
     const EVERY: Duration = Duration::from_secs(1);
+    /// The longest a reaper with no children to watch stays parked (a spawn wakes it sooner).
+    const IDLE: Duration = Duration::from_secs(600);
+    /// The reaper thread, unparked by each spawn.
+    static REAPER: OnceLock<std::thread::Thread> = OnceLock::new();
+    /// Sweeps in a row whose first zombie was a managed child: after this many the full scan
+    /// runs anyway, in case an unmanaged zombie is queued behind managed ones.
+    const PATIENCE: u32 = 5;
 
     fn managed() -> std::sync::MutexGuard<'static, HashSet<u32>> {
         MANAGED
@@ -509,6 +516,10 @@ pub(crate) mod orphans {
         let _g = GATE.read().unwrap_or_else(|p| p.into_inner());
         let child = cmd.spawn()?;
         managed().insert(child.id());
+        // A parked reaper (no children until now) resumes its sweeps.
+        if let Some(t) = REAPER.get() {
+            t.unpark();
+        }
         Ok(child)
     }
 
@@ -558,12 +569,35 @@ pub(crate) mod orphans {
                 std::thread::Builder::new()
                     .name("tick-reaper".into())
                     .spawn(|| {
+                        let mut waited = 0;
                         loop {
-                            sweep();
+                            match peek() {
+                                // No children at all: nothing can become an orphan zombie
+                                // until the next spawn, which unparks this thread. An orphan is
+                                // reparented before the job it outlived can be reaped, so it
+                                // is always seen here as a child first.
+                                Peek::NoChildren => {
+                                    waited = 0;
+                                    std::thread::park_timeout(IDLE);
+                                    continue;
+                                }
+                                Peek::Running => waited = 0,
+                                // Its supervisor is about to reap it: skip the costly scan
+                                // of every thread's children, unless that keeps happening.
+                                Peek::Zombie(pid) if is_managed_pid(pid) && waited < PATIENCE => {
+                                    waited += 1;
+                                }
+                                Peek::Zombie(_) => {
+                                    waited = 0;
+                                    sweep();
+                                }
+                            }
                             std::thread::sleep(EVERY);
                         }
                     })
-                    .map(drop)
+                    .map(|h| {
+                        let _ = REAPER.set(h.thread().clone());
+                    })
                     .map_err(|e| format!("start the orphan reaper: {e}"))
             })
             .clone()
@@ -572,6 +606,25 @@ pub(crate) mod orphans {
     const PEEK: WaitPidFlag = WaitPidFlag::WEXITED
         .union(WaitPidFlag::WNOHANG)
         .union(WaitPidFlag::WNOWAIT);
+
+    enum Peek {
+        NoChildren,
+        Running,
+        Zombie(Pid),
+    }
+
+    /// Whether this process has children, and the first zombie among them, without reaping.
+    fn peek() -> Peek {
+        match waitid(Id::All, PEEK) {
+            Err(nix::errno::Errno::ECHILD) => Peek::NoChildren,
+            Ok(st) => st.pid().map_or(Peek::Running, Peek::Zombie),
+            Err(_) => Peek::Running,
+        }
+    }
+
+    fn is_managed_pid(pid: Pid) -> bool {
+        u32::try_from(pid.as_raw()).is_ok_and(|u| managed().contains(&u))
+    }
 
     /// A zombie child, if any, without reaping it.
     fn some_zombie(id: Id<'_>) -> Option<Pid> {

@@ -9,7 +9,7 @@
 //! [`Local`], a run's output is mailed as cron does with `MAILTO` (see [`mail`]).
 //!
 //! `unsafe` is denied crate-wide except in the small `privdrop` module (Linux user switching
-//! in a `pre_exec` closure).
+//! and the SELinux exec context in `pre_exec` closures).
 #![deny(unsafe_code)]
 
 pub mod accounts;
@@ -21,6 +21,7 @@ mod lock;
 pub mod mail;
 mod privdrop;
 pub mod proc;
+pub mod selinux;
 pub mod supervise;
 mod tail;
 
@@ -142,6 +143,9 @@ pub struct Spec {
     /// When the run's output is mailed (the `mail=` annotation). Only matters if the executor
     /// has a [`Mailer`]; default [`MailWhen::Output`], cron's behaviour.
     pub mail: MailWhen,
+    /// The crontab file the job comes from (shared by its jobs), for its SELinux context (see
+    /// [`selinux`]). `None` (`tick exec`, tests): no SELinux context is set.
+    pub origin: Option<Arc<selinux::Origin>>,
     /// Also receive the live output, if set.
     pub stdout: Option<Output>,
     pub stderr: Option<Output>,
@@ -183,6 +187,37 @@ pub struct Local {
     /// Mails each run's output as cron does with `MAILTO` (see [`mail`]). `None` (the default)
     /// mails nothing: only `tick run` sets it, since `tick exec` runs under a cron that mails.
     pub mailer: Option<Arc<Mailer>>,
+    /// Receives what the executor itself has to report outside a run: the SELinux problems a
+    /// permissive host lets through.
+    pub log: Option<Arc<OnceLog>>,
+}
+
+/// A log that passes each distinct message on once (a job that runs every minute on a
+/// permissive host must not log the same SELinux warning every minute).
+pub struct OnceLog {
+    hook: mail::LogHook,
+    seen: Mutex<std::collections::HashSet<String>>,
+}
+
+impl OnceLog {
+    /// The most distinct messages remembered; later new ones are dropped.
+    pub const MAX: usize = 10_000;
+
+    pub fn new(hook: mail::LogHook) -> Arc<OnceLog> {
+        Arc::new(OnceLog {
+            hook,
+            seen: Mutex::default(),
+        })
+    }
+
+    /// Logs `msg` unless it was logged before.
+    pub fn log(&self, msg: &str) {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() < Self::MAX && seen.insert(msg.to_string()) {
+            drop(seen);
+            (self.hook)(msg);
+        }
+    }
 }
 
 /// The host name of this machine (empty if unknown).
@@ -458,6 +493,16 @@ impl Local {
             // What cron's PAM account stack (pam_unix) refuses, even without PAM.
             return self.fail_attempt(r, e);
         }
+        // The SELinux context cronie would give the job (feature `selinux`; nothing otherwise).
+        let sel = match selinux::for_job(s) {
+            Ok(d) => d,
+            Err(e) => return self.fail_attempt(r, e),
+        };
+        if let Some(log) = &self.log {
+            for w in &sel.warnings {
+                log.log(&format!("{}: {w}", s.job_id));
+            }
+        }
         // With PAM, a wrapper process opens the session and starts the job (see helper::pam).
         #[cfg(all(feature = "pam", target_os = "linux"))]
         let mut pam_status = None;
@@ -465,7 +510,7 @@ impl Local {
         let pam = cred.is_some() && helper::pam_enabled();
         #[cfg(all(feature = "pam", target_os = "linux"))]
         if pam {
-            match helper::pam::command(s, &s.user) {
+            match helper::pam::command(s, &s.user, &sel) {
                 Ok((c, pipes)) => {
                     cmd = c;
                     cmd.stdin(Stdio::piped())
@@ -479,6 +524,10 @@ impl Local {
         proc::set_process_group(&mut cmd);
         #[cfg(not(all(feature = "pam", target_os = "linux")))]
         let pam = false;
+        // A PAM wrapper sets it on the job it starts; the wrapper itself keeps the agent's.
+        if !pam && let Err(e) = proc::set_exec_context(&mut cmd, &sel) {
+            return self.fail_attempt(r, e);
+        }
         match &cred {
             // With PAM the wrapper switches users itself, after opening the session as root.
             Some(_) if pam => {}
@@ -496,10 +545,11 @@ impl Local {
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
-                return self.fail_attempt(
-                    r,
-                    format!("start: fork/exec {}: {}", s.shell, proc::io_error(&e)),
-                );
+                let mut why = format!("start: fork/exec {}: {}", s.shell, proc::io_error(&e));
+                if let Some(c) = &sel.context {
+                    why = format!("{why} (SELinux exec context {c})");
+                }
+                return self.fail_attempt(r, why);
             }
         };
         if let Some(h) = &self.on_start {

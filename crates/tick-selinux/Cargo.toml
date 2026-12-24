@@ -1,0 +1,16 @@
+[package]
+name = "tick-selinux"
+description = "Minimal libselinux bindings for running cron jobs in their SELinux context, as cronie does."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Links libselinux (needs libselinux-devel / libselinux1-dev to build). Off by default so that
+# the workspace builds and tests without the SELinux headers: without it the crate is a stub
+# that reports SELinux as disabled. Enabled by tick-executor's `selinux` feature.
+link = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }

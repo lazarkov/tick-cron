@@ -18,6 +18,9 @@ path = "src/main.rs"
 # Run user jobs through PAM (service "cron"); see tick-executor's `pam` feature. Linux, needs
 # libpam0g-dev / pam-devel to build.
 pam = ["tick-executor/pam"]
+# Run jobs in their SELinux context, as cronie does; see tick-executor's `selinux` feature.
+# Linux, needs libselinux-devel / libselinux1-dev to build.
+selinux = ["tick-executor/selinux"]
 
 [dependencies]
 tick-api.workspace = true

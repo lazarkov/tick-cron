@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tick_api::{JobSpec, RunStatus};
 use tick_assert::go;
+use tick_executor::selinux::Origin;
 use tick_executor::{Account, Spec, cron_env, current_account, lookup_account};
 use tick_journal::{Query, Store};
 use tick_scheduler::{HistoryFn, Job, Options, Schedule, derive_name, parse_options};
 
 /// The pseudo-path that reads the current user's crontab through `crontab -l`.
 pub const CRONTAB_L: &str = "crontab -l";
+
+/// A crontab file's SELinux context, when read (see [`tick_executor::selinux::Origin`]).
+pub type FileContext = Option<Result<String, String>>;
 
 /// One crontab file to load.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,11 +39,12 @@ impl Source {
     }
 
     /// Like [`Source::read`], but as root a crontab file must pass cron's checks before its
-    /// lines run as anyone (see [`trust`]); returns the content and the account its user jobs
-    /// run as (the file's owner for a `--crontab` file given without one).
-    pub fn read_trusted(&self, app: &App) -> Result<(Vec<u8>, String), String> {
+    /// lines run as anyone (see [`trust`]); returns the content, the account its user jobs
+    /// run as (the file's owner for a `--crontab` file given without one) and, as root with
+    /// SELinux, the file's context read from the same descriptor (as cronie's `fgetfilecon`).
+    pub fn read_trusted(&self, app: &App) -> Result<(Vec<u8>, String, FileContext), String> {
         if self.path == CRONTAB_L || !tick_executor::is_root() {
-            return Ok((self.read(app)?, self.owner.clone()));
+            return Ok((self.read(app)?, self.owner.clone(), None));
         }
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let open_err = |e: std::io::Error| {
@@ -74,7 +79,7 @@ impl Source {
         trust(rule, want, m.uid(), m.mode(), m.nlink(), m.is_file())?;
         let mut b = Vec::new();
         std::io::Read::read_to_end(&mut f, &mut b).map_err(open_err)?;
-        Ok((b, owner))
+        Ok((b, owner, tick_executor::selinux::file_context(&f)))
     }
 
     /// The file's content (`crontab -l` with no crontab is empty, not an error).
@@ -102,8 +107,9 @@ impl Source {
 
 /// Debian cron's checks on a crontab file before root runs its lines (database.c): a regular
 /// file with one link; a system crontab owned by root and not writable by group or others; a
-/// user crontab owned by its user and private to them. Anything else could be a file someone
-/// else planted or can still change. The message matches cron's log wording.
+/// user crontab owned by its user (or by root: cronie's setuid `crontab` on RHEL writes every
+/// spool file as root, and cronie accepts either) and private to them. Anything else could be
+/// a file someone else planted or can still change. The message matches cron's log wording.
 pub fn trust(
     kind: Kind,
     want_uid: u32,
@@ -118,7 +124,7 @@ pub fn trust(
     if nlink != 1 {
         return Err("NUMBER OF HARD LINKS > 1".into());
     }
-    if uid != want_uid {
+    if uid != want_uid && !(kind == Kind::User && uid == 0) {
         return Err(format!("WRONG FILE OWNER (uid {uid}, want {want_uid})"));
     }
     let bad = if kind == Kind::System { 0o022 } else { 0o077 };
@@ -393,6 +399,12 @@ pub fn fingerprint(app: &App, srcs: &[Source]) -> String {
         let b = s.read(app).unwrap_or_default();
         h.update(format!("{}\0{}\0", s.path, b.len()).as_bytes());
         h.update(&b);
+        // A relabeled crontab (chcon, restorecon) is reloaded too: its jobs' context changes.
+        if s.path != CRONTAB_L
+            && let Some(c) = tick_executor::selinux::path_context(Path::new(&s.path))
+        {
+            h.update(format!("\0selinux\0{c}\0").as_bytes());
+        }
     }
     tick_executor::hex(&h.finalize())
 }
@@ -412,6 +424,9 @@ pub struct LoadedJob {
     pub reboot: bool,
     /// The schedule could not be parsed.
     pub err: Option<String>,
+    /// The crontab file it comes from (its SELinux context), shared by its jobs; `None` for
+    /// `crontab -l`.
+    pub origin: Option<Arc<Origin>>,
 }
 
 /// What [`load_jobs`] found.
@@ -431,7 +446,7 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
     let cur = current_account().name;
     let mut read = 0;
     for src in srcs {
-        let (data, owner) = match src.read_trusted(app) {
+        let (data, owner, file_context) = match src.read_trusted(app) {
             Ok(d) => d,
             Err(e) => {
                 warns.push(format!("{}: {e}; skipped", src.path));
@@ -446,6 +461,13 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
             }
         };
         read += 1;
+        let origin = (src.path != CRONTAB_L).then(|| {
+            Arc::new(Origin {
+                path: src.path.clone(),
+                system: src.kind == Kind::System,
+                file_context,
+            })
+        });
         for d in &f.diagnostics {
             let sev = if d.severity == Severity::Error {
                 "error"
@@ -477,6 +499,7 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
                 schedule: None,
                 reboot: false,
                 err: None,
+                origin: origin.clone(),
             };
             if lj.id.is_empty() {
                 lj.id = derive_name(&owner, &lj.entry.schedule, &lj.entry.command);
@@ -575,6 +598,7 @@ impl LoadedJob {
             env: Some(env),
             lock_dir: (!lock_dir.as_os_str().is_empty()).then_some(lock_dir),
             user,
+            origin: self.origin.clone(),
             ..Spec::default()
         };
         self.opts.apply(s)

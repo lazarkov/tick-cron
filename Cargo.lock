@@ -1884,6 +1884,7 @@ dependencies = [
  "tick-api",
  "tick-assert",
  "tick-pam",
+ "tick-selinux",
 ]
 
 [[package]]
@@ -1919,6 +1920,13 @@ dependencies = [
  "tick-assert",
  "tick-cronexpr",
  "tick-executor",
+]
+
+[[package]]
+name = "tick-selinux"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -1,0 +1,1 @@
+/usr/lib/tick/tick-crond	--	gen_context(system_u:object_r:crond_exec_t,s0)

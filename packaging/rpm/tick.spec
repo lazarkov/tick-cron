@@ -14,8 +14,18 @@
 # /usr/share/tick/pam.d/crond, and %post installs it only when neither /etc/pam.d/crond nor
 # /etc/pam.d/cron exists. It is not a file of this package, so cronie installs over it
 # without a conflict (identical content: no .rpmorig/.rpmnew).
+#
+# SELinux (tick_selinux 1, the default build): tick runs each job in the context cronie would
+# give it, which the targeted policy defines only from cronie's domain, crond_t. Started from
+# /usr/bin/tick (bin_t), systemd runs it in unconfined_service_t and every job would be refused
+# while enforcing, so the package ships /usr/lib/tick/tick-crond, a copy of the binary, a policy
+# module "tick" that labels it crond_exec_t (cronie's type; no rules), and a tick.service
+# drop-in that starts it. /usr/bin/tick stays bin_t: confined users (user_t, staff_t) may not
+# execute crond_exec_t, and must still be able to run tick exec/logs/status. %post installs the
+# module (semodule, priority 200) and relabels the copy; erase removes the module.
 %global debug_package %{nil}
 %{!?tick_pam:%global tick_pam 0}
+%{!?tick_selinux:%global tick_selinux 0}
 %global __os_install_post %{nil}
 
 Name:           tick
@@ -28,6 +38,13 @@ BuildRequires:  systemd-rpm-macros
 # libpam.so.0 itself is required automatically (pam), from the binary's dependencies.
 BuildRequires:  pam-devel
 Requires(post): coreutils
+%endif
+%if %{tick_selinux}
+# libselinux.so.1 itself is required automatically, from the binary's dependencies.
+BuildRequires:  libselinux-devel
+BuildRequires:  selinux-policy-devel
+Requires(post): policycoreutils
+Requires(postun): policycoreutils
 %endif
 Requires(pre):  shadow-utils
 %{?systemd_requires}
@@ -46,6 +63,12 @@ Includes tick-uplink, the helper that reports runs to a tickd control plane.
 
 %prep
 %build
+%if %{tick_selinux}
+mkdir -p selinux
+cp %{tick_src}/packaging/selinux/tick.te %{tick_src}/packaging/selinux/tick.fc \
+	%{tick_src}/packaging/selinux/tick.if selinux/
+make -C selinux -f %{_datadir}/selinux/devel/Makefile tick.pp
+%endif
 
 %install
 install -D -m 0755 %{tick_bin}/tick %{buildroot}%{_bindir}/tick
@@ -65,6 +88,13 @@ install -m 0644 %{tick_src}/README.md %{tick_src}/docs/install.md %{tick_src}/do
 	%{tick_src}/docs/rollback.md %{buildroot}%{_docdir}/tick/
 %if %{tick_pam}
 install -D -m 0644 %{tick_src}/packaging/rpm/pam.crond %{buildroot}%{_datadir}/tick/pam.d/crond
+%endif
+%if %{tick_selinux}
+# A copy, not a link: a hard link shares the inode and so the label of /usr/bin/tick.
+install -D -m 0755 %{tick_bin}/tick %{buildroot}%{_prefix}/lib/tick/tick-crond
+install -D -m 0644 %{tick_src}/packaging/rpm/tick.service.selinux.conf \
+	%{buildroot}%{_unitdir}/tick.service.d/selinux.conf
+install -D -m 0644 selinux/tick.pp %{buildroot}%{_datadir}/selinux/packages/tick/tick.pp
 %endif
 install -D -m 0644 %{tick_src}/LICENSE %{buildroot}%{_defaultlicensedir}/tick/LICENSE
 %if 0%{?tick_man:1}
@@ -96,6 +126,15 @@ if [ ! -e /etc/pam.d/crond ] && [ ! -e /etc/pam.d/cron ] && [ ! -e %{_sharedstat
 	sha256sum /etc/pam.d/crond | cut -d' ' -f1 >%{_sharedstatedir}/tick/pam.d-crond.sha256
 fi
 %endif
+%if %{tick_selinux}
+# The policy module labelling /usr/lib/tick/tick-crond crond_exec_t (see the top of this file).
+# semodule also stores it when SELinux is disabled, so enabling SELinux later just works.
+if semodule -X 200 -i %{_datadir}/selinux/packages/tick/tick.pp; then
+	restorecon -F %{_prefix}/lib/tick/tick-crond || :
+else
+	echo "tick: could not install the SELinux module tick; tick.service will not run in crond_t" >&2
+fi
+%endif
 # Applies the presets, which on RHEL leave unknown units disabled.
 %systemd_post tick.service tick-shadow.timer
 
@@ -109,6 +148,11 @@ fi
 
 %postun
 %systemd_postun_with_restart tick.service tick-shadow.timer
+%if %{tick_selinux}
+if [ "$1" -eq 0 ]; then
+	semodule -X 200 -r tick >/dev/null 2>&1 || :
+fi
+%endif
 %if %{tick_pam}
 # Erase: /etc/pam.d/crond, if %post installed it, it is unchanged, and cronie does not own it.
 m=%{_sharedstatedir}/tick/pam.d-crond.sha256
@@ -129,6 +173,13 @@ fi
 %{_bindir}/tick-uplink
 %dir %{_prefix}/lib/tick
 %{_prefix}/lib/tick/tick-uplink
+%if %{tick_selinux}
+%{_prefix}/lib/tick/tick-crond
+%dir %{_unitdir}/tick.service.d
+%{_unitdir}/tick.service.d/selinux.conf
+%dir %{_datadir}/selinux/packages/tick
+%{_datadir}/selinux/packages/tick/tick.pp
+%endif
 %if %{tick_pam}
 %dir %{_datadir}/tick
 %dir %{_datadir}/tick/pam.d

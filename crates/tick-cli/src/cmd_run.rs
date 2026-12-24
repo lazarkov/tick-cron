@@ -259,6 +259,9 @@ impl Daemon {
     pub fn run(&self, app: &App, ctx: &Context) -> Result<(), String> {
         let logf = self.logf.clone();
         warn_if_cron_running(self.procs.as_ref(), &*logf);
+        if let Some(note) = tick_executor::selinux::agent_note() {
+            logf(&note);
+        }
 
         let store =
             Arc::new(tick_journal::Sqlite::open(&self.journal_path).map_err(|e| e.to_string())?);
@@ -351,6 +354,7 @@ impl Daemon {
             on_attempt: Some(hook.clone()),
             on_start: Some(hook),
             mailer: mailer.clone(),
+            log: Some(tick_executor::OnceLog::new(logf.clone())),
             ..Local::default()
         };
         if let Some(c) = &self.clock {

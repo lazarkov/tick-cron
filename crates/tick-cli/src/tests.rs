@@ -1017,6 +1017,7 @@ fn job_spec_view() {
         schedule: None,
         reboot: false,
         err: None,
+        origin: None,
     };
     let js = lj.job_spec("web1", "Europe/Belgrade");
     assert_eq!(js.id, "web1:backup");
@@ -1711,6 +1712,9 @@ fn crontab_files_must_pass_crons_checks() {
     assert_eq!(trust(Kind::User, 1000, 1000, 0o100600, 1, true), Ok(()));
     assert!(trust(Kind::User, 1000, 1000, 0o100640, 1, true).is_err());
     assert!(trust(Kind::User, 1000, 1001, 0o100600, 1, true).is_err());
+    // cronie's crontab (RHEL) leaves spool files owned by root, 0600.
+    assert_eq!(trust(Kind::User, 1000, 0, 0o100600, 1, true), Ok(()));
+    assert!(trust(Kind::User, 1000, 0, 0o100644, 1, true).is_err());
     assert!(
         trust(Kind::User, 1000, 1000, 0o100600, 2, true)
             .unwrap_err()

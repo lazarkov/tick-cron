@@ -950,7 +950,7 @@ Anonymous: 0 kB
     );
 }
 
-/// A job leads its own session (no controlling terminal) and its own process group.
+/// A job leads its own process group, and its own session when tick has a terminal.
 #[cfg(target_os = "linux")]
 #[test]
 fn jobs_run_in_their_own_session() {
@@ -962,7 +962,14 @@ fn jobs_run_in_their_own_session() {
     let r = Local::default().run(&bg(), &t.spec, now());
     let out = r.stdout_tail.trim().to_string();
     let pid = out.split(' ').next().unwrap().trim_start_matches("pid=");
-    assert_eq!(out, format!("pid={pid} pgid={pid} sid={pid}"), "{r:?}");
+    assert!(out.starts_with(&format!("pid={pid} pgid={pid} ")), "{r:?}");
+    // A new session only when there is a terminal to leave (see privdrop::new_session).
+    let sid = out.rsplit("sid=").next().unwrap();
+    assert_eq!(
+        sid == pid,
+        crate::privdrop::has_controlling_terminal(),
+        "{r:?}"
+    );
 }
 
 /// Root enters the job's directory as the job's user: a HOME the user cannot enter fails the

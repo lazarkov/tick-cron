@@ -193,3 +193,24 @@ pub fn pass_fd(cmd: &mut Command, fd: std::os::fd::BorrowedFd<'_>, target: i32) 
     use std::os::fd::AsRawFd;
     crate::privdrop::pass_fd(cmd, fd.as_raw_fd(), target);
 }
+
+/// Makes `cmd`'s child exec in the SELinux context `d` asks for, if any (see [`crate::selinux`]):
+/// written before any user switch registered after this call. When the decision was made
+/// while enforcing, failing to set it fails the start; permissive, it is ignored (cronie).
+pub fn set_exec_context(cmd: &mut Command, d: &crate::selinux::Decision) -> Result<(), String> {
+    let Some(c) = &d.context else {
+        return Ok(());
+    };
+    let raw = std::ffi::CString::new(c.as_bytes())
+        .map_err(|_| format!("selinux: malformed context {c:?}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        crate::privdrop::set_exec_context(cmd, raw, d.enforcing);
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cmd, raw);
+        Err("selinux: exec contexts need Linux".to_string())
+    }
+}

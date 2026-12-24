@@ -14,6 +14,9 @@ sha1.workspace = true
 crossbeam-channel.workspace = true
 getrandom = "0.3"
 nix = { version = "0.30", features = ["fs", "hostname", "poll", "process", "resource", "signal", "user"] }
+# The context string handling and decisions are always built (and tested); only the `selinux`
+# feature links libselinux.
+tick-selinux.workspace = true
 
 # kqueue (`EVFILT_PROC`): the supervisor sees a job's exit without reaping it (supervise.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -28,6 +31,11 @@ tick-pam = { workspace = true, optional = true }
 # account, credentials, session (limits, loginuid, env). Linux only; links libpam, so building
 # needs libpam0g-dev / pam-devel. Off by default.
 pam = ["dep:tick-pam", "tick-pam/link"]
+# Runs each job in the SELinux context cronie would give it (the crontab owner's default
+# context, or the system cron context for /etc/crontab and /etc/cron.d), after checking the
+# crontab file's label as cronie does (see `selinux`). Linux only; links libselinux, so building
+# needs libselinux-devel / libselinux1-dev. Off by default.
+selinux = ["tick-selinux/link"]
 
 [dev-dependencies]
 tempfile.workspace = true

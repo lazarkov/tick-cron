@@ -220,8 +220,9 @@ impl Scheduler {
         } else {
             self.host.clone()
         };
-        let mut jobs = self.jobs.clone();
-        let (mut by_id, p) = self.build(&jobs, start, None);
+        // The job set: the scheduler's own until a reload replaces it (no copy per job).
+        let mut reloaded: Option<Vec<Job>> = None;
+        let (mut by_id, p) = self.build(&self.jobs, start, None);
         *self.lock_planner() = Some(p);
 
         let job_ctx = Context::new();
@@ -265,7 +266,7 @@ impl Scheduler {
 
         if self.run_reboot.as_ref().is_none_or(|f| f()) {
             let mut seen = HashSet::new();
-            for j in &jobs {
+            for j in &self.jobs {
                 if seen.insert(j.id.clone()) && j.reboot {
                     self.logf(&format!("scheduler: @reboot {}", j.id));
                     dispatch(j, start, "");
@@ -289,10 +290,11 @@ impl Scheduler {
             for m in &missed {
                 self.handle_missed(m, now, &host);
             }
+            let jobs = reloaded.as_deref().unwrap_or(&self.jobs);
             for d in &due {
-                if let Some(j) = by_id.get(&d.job_id) {
+                if let Some(&i) = by_id.get(&d.job_id) {
                     dispatch(
-                        j,
+                        &jobs[i],
                         d.scheduled,
                         if d.catch_up {
                             "catch-up run for missed fire time(s)"
@@ -341,9 +343,9 @@ impl Scheduler {
                     // Running jobs keep running; fire times already handled are not repeated.
                     let Ok(new_jobs) = new_jobs else { continue };
                     let now = clk.now();
-                    jobs = new_jobs;
                     let mut guard = self.lock_planner();
-                    let (ids, p) = self.build(&jobs, now, guard.as_ref());
+                    let (ids, p) = self.build(&new_jobs, now, guard.as_ref());
+                    reloaded = Some(new_jobs);
                     by_id = ids;
                     *guard = Some(p);
                     drop(guard);
@@ -369,11 +371,11 @@ impl Scheduler {
         jobs: &[Job],
         now: Timestamp,
         prev: Option<&Planner>,
-    ) -> (HashMap<String, Job>, Planner) {
+    ) -> (HashMap<String, usize>, Planner) {
         let mut by_id = HashMap::with_capacity(jobs.len());
         let mut plan = Vec::new();
         let mut last: HashMap<String, Timestamp> = HashMap::new();
-        for j in jobs {
+        for (i, j) in jobs.iter().enumerate() {
             if by_id.contains_key(&j.id) {
                 self.logf(&format!(
                     "scheduler: duplicate job ID {}: later entry ignored",
@@ -381,7 +383,7 @@ impl Scheduler {
                 ));
                 continue;
             }
-            by_id.insert(j.id.clone(), j.clone());
+            by_id.insert(j.id.clone(), i);
             plan.push(PlanJob {
                 id: j.id.clone(),
                 schedule: j.schedule.clone(),

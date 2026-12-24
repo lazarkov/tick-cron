@@ -197,7 +197,11 @@ impl Daemon {
                 {
                     up.set_inventory(Daemon::inventory(&app, up, &l.jobs));
                 }
-                scheduler_jobs(&l.jobs, &lock_dir, &*logf)
+                let jobs = scheduler_jobs(&l.jobs, &lock_dir, &*logf);
+                drop(l);
+                // Parsing a large crontab peaks well above what the jobs keep: hand it back.
+                tick_executor::release_free_memory();
+                jobs
             })
         };
         let jobs = load();

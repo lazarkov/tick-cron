@@ -110,12 +110,12 @@ pub fn cmd_exec(app: &App, args: &[String]) -> i32 {
         ..Spec::default()
     };
     if fs.get_bool("cron-env") {
-        spec.env = Some(tick_executor::cron_env(
+        spec.env = Some(Arc::new(tick_executor::cron_env(
             &tick_executor::current_account(),
             &BTreeMap::new(),
-        ));
+        )));
     } else {
-        spec.env = Some(tick_executor::process_env());
+        spec.env = Some(Arc::new(tick_executor::process_env()));
         spec.dir = std::env::current_dir()
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();

@@ -392,7 +392,7 @@ impl Report {
                 env: if e.vars.is_empty() {
                     None
                 } else {
-                    Some(e.vars.clone())
+                    Some(std::sync::Arc::new(e.vars.clone()))
                 },
                 dir: e.dir.clone(),
                 timeout,

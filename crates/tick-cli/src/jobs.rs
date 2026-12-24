@@ -3,6 +3,7 @@
 use crate::App;
 use crate::crontab::{Compiled, Entry, Kind, Severity};
 use sha1::{Digest, Sha1};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tick_api::{JobSpec, RunStatus};
@@ -261,18 +262,45 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
     }
 }
 
+/// Shares accounts and environments between the specs of many jobs: one crontab owner's
+/// jobs usually have the same environment, and looking the account up once is enough.
+#[derive(Default)]
+pub struct SpecCache {
+    accounts: HashMap<String, Account>,
+    /// Keyed by owner and the crontab's variables.
+    envs: HashMap<(String, Vars), Arc<Vars>>,
+}
+
+type Vars = BTreeMap<String, String>;
+
 impl LoadedJob {
     /// The executor spec for this job.
     pub fn spec(&self, lock_dir: &Path) -> Spec {
-        let acct = lookup_account(&self.owner).unwrap_or(Account {
-            name: self.owner.clone(),
-            home: String::new(),
-        });
+        self.spec_cached(lock_dir, &mut SpecCache::default())
+    }
+
+    /// [`LoadedJob::spec`], reusing what `cache` already holds.
+    pub fn spec_cached(&self, lock_dir: &Path, cache: &mut SpecCache) -> Spec {
+        let acct = cache
+            .accounts
+            .entry(self.owner.clone())
+            .or_insert_with(|| {
+                lookup_account(&self.owner).unwrap_or(Account {
+                    name: self.owner.clone(),
+                    home: String::new(),
+                })
+            })
+            .clone();
+        let env = cache
+            .envs
+            .entry((self.owner.clone(), self.entry.env.clone()))
+            .or_insert_with(|| Arc::new(cron_env(&acct, &self.entry.env)))
+            .clone();
         let s = Spec {
             job_id: self.id.clone(),
             command: self.entry.command.clone(),
             stdin: self.entry.stdin.clone(),
-            env: Some(cron_env(&acct, &self.entry.env)),
+            env: Some(env),
             lock_dir: lock_dir.to_path_buf(),
             user: self.owner.clone(),
             ..Spec::default()
@@ -309,7 +337,8 @@ pub fn sort_loaded(jobs: &mut [LoadedJob]) {
 
 /// Scheduler jobs for the loaded jobs that have a valid schedule (or are @reboot).
 pub fn scheduler_jobs(loaded: &[LoadedJob], lock_dir: &Path, logf: &dyn Fn(&str)) -> Vec<Job> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(loaded.len());
+    let mut cache = SpecCache::default();
     for lj in loaded {
         if let Some(e) = &lj.err {
             logf(&format!("{}: {}: not scheduled: {e}", lj.source, lj.id));
@@ -320,7 +349,7 @@ pub fn scheduler_jobs(loaded: &[LoadedJob], lock_dir: &Path, logf: &dyn Fn(&str)
             schedule: lj.schedule.clone(),
             reboot: lj.reboot,
             catch_up: lj.opts.catch_up,
-            spec: lj.spec(lock_dir),
+            spec: lj.spec_cached(lock_dir, &mut cache),
         });
     }
     out

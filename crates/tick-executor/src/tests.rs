@@ -17,13 +17,13 @@ fn test_spec(name: &str, cmd: &str) -> TestSpec {
         spec: Spec {
             job_id: format!("job-{name}"),
             command: cmd.to_string(),
-            env: Some(cron_env(
+            env: Some(Arc::new(cron_env(
                 &Account {
                     name: "tester".into(),
                     home: h,
                 },
                 &BTreeMap::new(),
-            )),
+            ))),
             lock_dir: home.path().join("locks"),
             ..Spec::default()
         },
@@ -162,13 +162,13 @@ fn test_cron_like_environment() {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    t.spec.env = Some(cron_env(
+    t.spec.env = Some(Arc::new(cron_env(
         &Account {
             name: "tester".into(),
             home: home.clone(),
         },
         &entry,
-    ));
+    )));
     let r = Local::default().run(&bg(), &t.spec, now());
     let real_home = fs::canonicalize(&home)
         .unwrap()
@@ -639,7 +639,7 @@ fn test_with_defaults() {
         .into_iter()
         .collect();
     let s = with_defaults(Spec {
-        env: Some(bare),
+        env: Some(Arc::new(bare)),
         ..Spec::default()
     });
     assert!(s.shell == "/bin/sh" && s.dir == "/", "{s:?}");
@@ -649,7 +649,7 @@ fn test_with_defaults() {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     let s = with_defaults(Spec {
-        env: Some(env),
+        env: Some(Arc::new(env)),
         max_output: 7,
         lock_dir: "/x".into(),
         ..Spec::default()
@@ -672,7 +672,7 @@ fn test_run_with_bare_environment() {
     let s = Spec {
         job_id: "bare".into(),
         command: "pwd".into(),
-        env: Some(env),
+        env: Some(Arc::new(env)),
         lock_dir: dir.path().to_path_buf(),
         ..Spec::default()
     };

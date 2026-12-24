@@ -21,7 +21,7 @@ pub mod proc;
 mod supervise;
 mod tail;
 
-pub use alloc::limit_malloc_arenas;
+pub use alloc::{limit_malloc_arenas, release_free_memory};
 pub use context::{Context, ContextError};
 pub use env::{
     Account, CRON_PATH, CRON_SHELL, cron_env, current_account, env_list, env_map, lookup_account,
@@ -114,7 +114,8 @@ pub struct Spec {
     /// Default: `env["SHELL"]`, else `/bin/sh`.
     pub shell: String,
     /// The cron-style environment (not the caller's); `None` = [`cron_env`] for the current user.
-    pub env: Option<BTreeMap<String, String>>,
+    /// Shared: the jobs of one crontab owner usually have the same environment.
+    pub env: Option<Arc<BTreeMap<String, String>>>,
     /// Working directory, default the user's home (`env["HOME"]`), else `/`.
     pub dir: String,
     /// Zero = none.
@@ -241,7 +242,7 @@ pub fn backoff(base: Duration, attempt: u32) -> Duration {
 pub fn with_defaults(mut s: Spec) -> Spec {
     let env = s
         .env
-        .get_or_insert_with(|| cron_env(&current_account(), &BTreeMap::new()));
+        .get_or_insert_with(|| Arc::new(cron_env(&current_account(), &BTreeMap::new())));
     if s.shell.is_empty() {
         s.shell = env.get("SHELL").cloned().unwrap_or_default();
     }
@@ -407,7 +408,7 @@ impl Local {
         cmd.arg("-c")
             .arg(&s.command)
             .env_clear()
-            .envs(s.env.iter().flatten())
+            .envs(s.env.iter().flat_map(|e| e.iter()))
             .current_dir(&s.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

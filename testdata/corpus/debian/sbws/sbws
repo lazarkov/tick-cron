@@ -1,0 +1,2 @@
+05 0     * * *   sbws  /usr/bin/sbws cleanup
+35 *     * * *   sbws  /usr/bin/sbws generate

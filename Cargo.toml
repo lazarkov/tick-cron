@@ -26,6 +26,7 @@ tick-shadow = { path = "crates/tick-shadow" }
 tick-crontab = { path = "crates/tick-crontab" }
 tick-uplink = { path = "crates/tick-uplink" }
 tick-controlplane = { path = "crates/tick-controlplane" }
+tick-pam = { path = "crates/tick-pam" }
 regex = "1"
 sha1 = "0.10"
 crossbeam-channel = "0.5"

@@ -1,0 +1,3 @@
+#mins hrs	dom mon dow	user	command
+26 22		* * *		root	chronic dkim-rotate --minor
+26 4		* * *		root	chronic dkim-rotate --major

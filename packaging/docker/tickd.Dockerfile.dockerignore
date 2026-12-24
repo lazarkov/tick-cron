@@ -1,0 +1,6 @@
+# Build context is the repository root; send only what cargo needs.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/**/target/

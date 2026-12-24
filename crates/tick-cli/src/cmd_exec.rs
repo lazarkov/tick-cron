@@ -97,14 +97,15 @@ pub fn cmd_exec(app: &App, args: &[String]) -> i32 {
     }
 
     let mut spec = Spec {
-        job_id: job.clone(),
+        job_id: job.as_str().into(),
         command: shell_command(&cmd_args),
         shell: fs.get_str("shell"),
         timeout: fs.get_dur("timeout"),
         retries: u32::try_from(fs.get_int("retries")).unwrap_or(0),
         backoff: fs.get_dur("backoff"),
         lock: fs.get_bool("lock"),
-        lock_dir: PathBuf::from(fs.get_str("lock-dir")),
+        lock_dir: Some(PathBuf::from(fs.get_str("lock-dir")).into())
+            .filter(|d: &Arc<std::path::Path>| !d.as_os_str().is_empty()),
         max_output: usize::try_from(fs.get_int("max-output")).unwrap_or(0),
         expect,
         ..Spec::default()

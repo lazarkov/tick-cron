@@ -9,12 +9,15 @@
 mod config;
 
 use config::{Config, ConfigError, parse_config};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tick_controlplane::destinations::url_origin;
 use tick_controlplane::{
-    AsyncNotifier, CronNextFire, Engine, EngineConfig, Router, ServerConfig, SlackNotifier,
+    AsyncNotifier, CronNextFire, EmailConfig, EmailNotifier, Engine, EngineConfig,
+    NamedDestination, Notifier, PagerDutyNotifier, Router, ServerConfig, SlackNotifier,
     SqliteStore, Store, WebhookNotifier,
 };
 use tokio_util::sync::CancellationToken;
@@ -33,6 +36,8 @@ enum Error {
     Timezone(String),
     #[error("{0}")]
     Store(#[from] tick_controlplane::StoreError),
+    #[error("alerting: {0}")]
+    Alerting(String),
     #[error("listen {0}: {1}")]
     Listen(String, std::io::Error),
     #[error("serve: {0}")]
@@ -45,6 +50,15 @@ fn listen_addr(listen: &str) -> String {
         format!("0.0.0.0{listen}")
     } else {
         listen.to_string()
+    }
+}
+
+/// Where the web UI is served.
+fn ui_url(cfg: &Config, bound: SocketAddr) -> String {
+    if cfg.public_url.is_empty() {
+        format!("http://{bound}/")
+    } else {
+        format!("{}/", cfg.public_url)
     }
 }
 
@@ -74,15 +88,9 @@ async fn serve(
     shutdown: impl Future<Output = ()>,
     on_listen: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
 ) -> Result<(), Error> {
-    let router = Router {
-        webhook: (!cfg.webhook_url.is_empty()).then(|| {
-            Arc::new(WebhookNotifier::new(&cfg.webhook_url)) as Arc<dyn tick_controlplane::Notifier>
-        }),
-        slack: (!cfg.slack_url.is_empty())
-            .then(|| SlackNotifier::new(&cfg.slack_url, &cfg.slack_channel)),
-        default: cfg.alert_default.clone(),
-    };
-    let notifier = Arc::new(AsyncNotifier::new(Arc::new(router), NOTIFY_QUEUE));
+    let router = Arc::new(alert_router(cfg)?);
+    warn_unroutable(&router, &*store);
+    let notifier = Arc::new(AsyncNotifier::new(router.clone(), NOTIFY_QUEUE));
     let mut ec = EngineConfig::new(store.clone(), Arc::new(CronNextFire::new(tz)));
     ec.notifier = Some(notifier.clone());
     ec.grace = cfg.grace;
@@ -95,6 +103,7 @@ async fn serve(
     let mut sc = ServerConfig::new(store, engine.clone());
     sc.admin_token = cfg.admin_token.clone();
     sc.max_body_bytes = cfg.max_body_bytes;
+    sc.alert_router = Some(router.clone());
     let app = tick_controlplane::router(sc);
 
     let addr = listen_addr(&cfg.listen);
@@ -102,7 +111,8 @@ async fn serve(
         .await
         .map_err(|e| Error::Listen(addr.clone(), e))?;
     let bound = ln.local_addr().map_err(|e| Error::Listen(addr, e))?;
-    tracing::info!(addr = %bound, db = %cfg.db, alert_default = %cfg.alert_default, "tickd listening");
+    let named: Vec<&String> = router.named.keys().collect();
+    tracing::info!(addr = %bound, db = %cfg.db, alert_default = %cfg.alert_default, destinations = ?named, ui = %ui_url(cfg, bound), "tickd listening");
     if let Some(f) = on_listen {
         f(bound);
     }
@@ -146,6 +156,147 @@ async fn serve(
         tracing::error!(err = %e, "pending alert notifications dropped");
     }
     result
+}
+
+/// The alert destinations configured in `cfg`: the flags' unnamed ones plus the named ones of
+/// `-destinations`. The default route must resolve.
+fn alert_router(cfg: &Config) -> Result<Router, Error> {
+    let m = &cfg.smtp;
+    let email_cfg = |to: &[String], from: &str| EmailConfig {
+        host: m.host.clone(),
+        port: m.port,
+        security: m.security,
+        username: m.username.clone(),
+        password: m.password.0.clone(),
+        from: if from.is_empty() {
+            m.from.clone()
+        } else {
+            from.into()
+        },
+        to: to.to_vec(),
+        public_url: cfg.public_url.clone(),
+        timeout: Duration::ZERO,
+        ca_pem: m.ca_pem.clone(),
+    };
+    let email_notifier = |to: &[String], from: &str| -> Result<Arc<dyn Notifier>, String> {
+        let n = EmailNotifier::new(&email_cfg(to, from)).map_err(|e| e.0)?;
+        Ok(Arc::new(n))
+    };
+    let email = if m.host.is_empty() || m.to.is_empty() {
+        None
+    } else {
+        Some(email_notifier(&m.to, "").map_err(Error::Alerting)?)
+    };
+    let pd_url = |url: &str| {
+        if url.is_empty() {
+            cfg.pagerduty.url.clone()
+        } else {
+            url.to_string()
+        }
+    };
+    let pagerduty = (!cfg.pagerduty.routing_key.is_empty()).then(|| {
+        Arc::new(PagerDutyNotifier::new(
+            cfg.pagerduty.routing_key.0.clone(),
+            &cfg.pagerduty.url,
+            &cfg.public_url,
+        )) as Arc<dyn Notifier>
+    });
+    let mut named = BTreeMap::new();
+    let d = &cfg.destinations;
+    for (name, e) in &d.email {
+        let desc = format!(
+            "{} recipient{}: {}",
+            e.to.len(),
+            if e.to.len() == 1 { "" } else { "s" },
+            e.to.join(", ")
+        );
+        let n = email_notifier(&e.to, &e.from)
+            .map_err(|err| Error::Alerting(format!("[email.{name}]: {err}")))?;
+        named.insert(
+            format!("email:{name}"),
+            NamedDestination {
+                notifier: n,
+                description: desc,
+            },
+        );
+    }
+    for (name, p) in &d.pagerduty {
+        let n = PagerDutyNotifier::new(p.routing_key.clone(), &pd_url(&p.url), &cfg.public_url);
+        named.insert(
+            format!("pagerduty:{name}"),
+            NamedDestination {
+                notifier: Arc::new(n),
+                description: format!("PagerDuty service (routing key from {})", p.key_source),
+            },
+        );
+    }
+    for (name, w) in &d.webhook {
+        let n = WebhookNotifier::new(&w.url).with_public_url(&cfg.public_url);
+        named.insert(
+            format!("webhook:{name}"),
+            NamedDestination {
+                notifier: Arc::new(n),
+                description: format!("webhook at {}", url_origin(&w.url)),
+            },
+        );
+    }
+    for (name, sd) in &d.slack {
+        let (url, via) = if sd.webhook_url.is_empty() {
+            (cfg.slack_url.as_str(), "the -slack-webhook-url webhook")
+        } else {
+            (sd.webhook_url.as_str(), "its own webhook")
+        };
+        let n = SlackNotifier::new(url, &sd.channel).with_public_url(&cfg.public_url);
+        let ch = if sd.channel.is_empty() {
+            "the webhook's channel".to_string()
+        } else {
+            sd.channel.clone()
+        };
+        named.insert(
+            format!("slack:{name}"),
+            NamedDestination {
+                notifier: Arc::new(n),
+                description: format!("Slack, {ch} via {via}"),
+            },
+        );
+    }
+    let router = Router {
+        webhook: (!cfg.webhook_url.is_empty()).then(|| {
+            Arc::new(WebhookNotifier::new(&cfg.webhook_url).with_public_url(&cfg.public_url))
+                as Arc<dyn Notifier>
+        }),
+        slack: (!cfg.slack_url.is_empty()).then(|| {
+            SlackNotifier::new(&cfg.slack_url, &cfg.slack_channel).with_public_url(&cfg.public_url)
+        }),
+        email,
+        pagerduty,
+        named,
+        default: cfg.alert_default.clone(),
+    };
+    let bad = router.check(&router.default);
+    if !bad.is_empty() {
+        return Err(Error::Alerting(format!(
+            "-alert-default {:?}: {}",
+            router.default,
+            bad.join("; ")
+        )));
+    }
+    Ok(router)
+}
+
+/// Logs stored jobs whose `alert=` routes no longer resolve (e.g. a destination was removed
+/// from the file since their inventory was pushed).
+fn warn_unroutable(router: &Router, store: &dyn Store) {
+    match store.jobs() {
+        Err(e) => tracing::error!(err = %e, "checking alert routes"),
+        Ok(jobs) => {
+            for j in &jobs {
+                if let Some(msg) = tick_controlplane::server::route_warning(router, j) {
+                    tracing::warn!(host = %j.host, job = %j.id, "{msg}");
+                }
+            }
+        }
+    }
 }
 
 /// Drives the engine; it is the only place tickd uses a ticker.

@@ -185,18 +185,75 @@ pub struct HostToken {
 
 /// Annotation keys a `# tick:` crontab comment may carry. `expect.*` keys live in tick-assert.
 /// Every key must have a consumer; tick-crontab has a drift test.
+/// The line protocol between the agent and its `tick-uplink` helper process: one JSON value per
+/// line, [`HelperConfig`] then [`Request`]s on the helper's stdin, [`Reply`]s on its stdout.
+/// The agent itself links no HTTP or TLS code; only the helper talks to tickd.
+pub mod helper {
+    use super::{JobSpec, RunEvent};
+    use serde::{Deserialize, Serialize};
+
+    /// The first line: the client settings (the token travels here, never in argv or env).
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HelperConfig {
+        pub url: String,
+        pub host: String,
+        pub token: String,
+        pub spool_dir: String,
+        /// Zero: the client's defaults.
+        pub attempts: u32,
+        pub base_backoff_ms: u64,
+        pub max_backoff_ms: u64,
+    }
+
+    /// What the agent asks. Every request but `Enqueue` and `Cancel` gets one [`Reply`] with its
+    /// `id`; the config line gets the reply with id 0.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Request {
+        /// Buffer a run event (no reply).
+        Enqueue(Box<RunEvent>),
+        /// Replace this host's job inventory.
+        Inventory { id: u64, jobs: Vec<JobSpec> },
+        /// Deliver buffered and spooled events now.
+        Flush { id: u64 },
+        /// Events waiting in the buffer and the spool.
+        Pending { id: u64 },
+        /// Deliver every `every_ms` until canceled; replies when the loop ends.
+        Run { id: u64, every_ms: u64 },
+        /// Cancel request `id` (no reply of its own).
+        Cancel { id: u64 },
+    }
+
+    /// The outcome of a request.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Reply {
+        pub id: u64,
+        /// Empty: success.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub err: String,
+        /// The failure left the data in the spool for a later attempt.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub spooled: bool,
+        /// For `Pending`.
+        #[serde(default)]
+        pub pending: usize,
+    }
+}
+
 pub mod annotations {
     pub const NAME: &str = "name";
     pub const RETRIES: &str = "retries";
     pub const BACKOFF: &str = "backoff";
     pub const TIMEOUT: &str = "timeout";
     pub const LOCK: &str = "lock";
+    /// When to mail a run's output: output (cron's rule), failure or never.
+    pub const MAIL: &str = "mail";
     pub const CATCHUP: &str = "catchup";
     pub const ALERT: &str = "alert";
     pub const LATE: &str = "late";
     pub const PING: &str = "ping";
     /// Keys the agent acts on.
-    pub const AGENT: &[&str] = &[NAME, RETRIES, BACKOFF, TIMEOUT, LOCK, CATCHUP];
+    pub const AGENT: &[&str] = &[NAME, RETRIES, BACKOFF, TIMEOUT, LOCK, CATCHUP, MAIL];
     /// Keys the control plane acts on.
     pub const CONTROL_PLANE: &[&str] = &[ALERT, LATE, PING, TIMEOUT];
 }
@@ -275,5 +332,47 @@ mod tests {
         assert!(t.token.is_empty());
         let s: JobStatus = serde_json::from_str(r#"{"id":"h:j"}"#).unwrap();
         assert_eq!(s.spec.id, "h:j");
+    }
+}
+
+/// File-system checks shared by the root daemon's state, lock and journal code.
+pub mod fsutil {
+    use std::path::Path;
+
+    /// Every existing component of `dir` must be owned by `uid` or root and not writable by
+    /// group or others (a sticky ancestor such as /tmp is fine; the directory itself must not
+    /// be a symlink). Root uses this with uid 0 before writing state into `dir`, so no other
+    /// user can have planted the directory or swap a component for a symlink.
+    pub fn check_dir_owned_by(dir: &Path, uid: u32) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join(dir)
+        };
+        let mut first = true;
+        for c in dir.ancestors() {
+            let Ok(m) = std::fs::symlink_metadata(c) else {
+                continue; // not created yet
+            };
+            let what = c.display();
+            if m.file_type().is_symlink() && first {
+                return Err(format!("{what} is a symlink"));
+            }
+            if m.uid() != uid && m.uid() != 0 {
+                return Err(format!("{what} is owned by uid {}, not root", m.uid()));
+            }
+            let sticky = m.mode() & 0o1000 != 0;
+            if m.mode() & 0o022 != 0 && (first || !sticky) {
+                return Err(format!(
+                    "{what} is writable by group or others (mode {:o})",
+                    m.mode() & 0o7777
+                ));
+            }
+            first = false;
+        }
+        Ok(())
     }
 }

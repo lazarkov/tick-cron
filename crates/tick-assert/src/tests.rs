@@ -407,3 +407,57 @@ proptest::proptest! {
         let _ = go::parse_nanos(&s);
     }
 }
+
+#[test]
+fn file_patterns_cannot_walk_the_filesystem() {
+    assert!(newest_match("/**/*").err().unwrap().contains("recursive"));
+    let d = tempfile::tempdir().unwrap();
+    for i in 0..(MAX_MATCHES + 1) {
+        std::fs::write(d.path().join(format!("f{i}")), "").unwrap();
+    }
+    let e = newest_match(&format!("{}/*", d.path().display()))
+        .err()
+        .unwrap();
+    assert!(e.contains("more than"), "{e}");
+    std::fs::write(d.path().join("one.sql"), "x").unwrap();
+    assert!(newest_match(&format!("{}/*.sql", d.path().display())).is_ok());
+}
+
+#[test]
+fn match_replies_round_trip() {
+    let a = Artifact {
+        path: "/srv/back ups/a\nb.tar".to_string(),
+        size: 42,
+        modified: Timestamp::new(1_700_000_000, 123_456_789).unwrap(),
+    };
+    assert_eq!(decode_match(&encode_match(&Ok(a.clone()))), Ok(a));
+    let e = Err("no file matches /x/*\nsecond line".to_string());
+    assert_eq!(decode_match(&encode_match(&e)), e);
+    for bad in [
+        &b""[..],
+        b"ok 1 2\n/x",
+        b"ok a 1 2\n/x",
+        b"nope\n",
+        b"ok 1 2 3",
+    ] {
+        assert_eq!(
+            decode_match(bad),
+            Err("malformed reply from the file check".to_string()),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn apply_with_uses_the_given_search() {
+    let mut r = run(RunStatus::Succeeded);
+    let expect = m(&[(KEY_FILE, "/only/as/user/*")]);
+    let seen = std::sync::Mutex::new(Vec::new());
+    apply_with(&mut r, &expect, Timestamp::UNIX_EPOCH, &|p| {
+        seen.lock().unwrap().push(p.to_string());
+        Err("permission denied".to_string())
+    });
+    assert_eq!(*seen.lock().unwrap(), ["/only/as/user/*"]);
+    assert_eq!(r.status, RunStatus::Failed);
+    assert_eq!(r.reason, "assertion failed: expect.file: permission denied");
+}

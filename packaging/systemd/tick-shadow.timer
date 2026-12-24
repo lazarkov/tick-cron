@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Tick shadow pass over cron's logs
+Documentation=file:///usr/share/doc/tick/migration.md
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

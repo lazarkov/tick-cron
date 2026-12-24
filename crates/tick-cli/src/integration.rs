@@ -1,16 +1,12 @@
-//! The links from the agent commands to `tick-crontab`, `tick-cronexpr` and `tick-uplink`:
-//! the real [`CrontabParser`], `tick validate` / `tick next`, and the control-plane client
-//! behind the [`Uplink`] trait.
+//! The links from the agent commands to `tick-crontab` and `tick-cronexpr`: the real
+//! [`CrontabParser`], `tick validate` / `tick next`, and the control-plane client behind the
+//! [`Uplink`] trait (the `tick-uplink` helper process).
 use crate::crontab::{Compiled, CrontabFile, CrontabParser, Diagnostic, Entry, Kind, Severity};
-use crate::uplink::{Uplink, UplinkConfig, UplinkError};
+use crate::uplink::{Uplink, UplinkConfig};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
-use tick_api::{JobSpec, RunEvent};
-use tick_executor::Context;
-use tick_uplink::{BlockingClient, CancellationToken};
 
 /// The crontab parser the commands use: `tick_crontab::parse` and `tick_cronexpr::parse`.
 pub fn crontab_parser() -> Arc<dyn CrontabParser> {
@@ -104,76 +100,12 @@ pub fn next_main(
     tick_crontab::next_main(args, stdout, stderr, Timestamp::now())
 }
 
-/// Creates the control-plane client for `--server`.
+/// Creates the control-plane client for `--server`: a `tick-uplink` helper process.
 pub fn new_uplink(cfg: &UplinkConfig) -> Result<Arc<dyn Uplink>, String> {
-    let c = BlockingClient::new(tick_uplink::Config {
-        url: cfg.url.clone(),
-        host: cfg.host.clone(),
-        token: cfg.token.clone(),
-        spool_dir: cfg.spool_dir.clone(),
-        attempts: cfg.attempts as usize,
-        base_backoff: cfg.base_backoff,
-        max_backoff: cfg.max_backoff,
-        ..tick_uplink::Config::default()
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(Arc::new(ClientUplink(c)))
-}
-
-/// [`Uplink`] over the blocking `tick-uplink` client.
-struct ClientUplink(BlockingClient);
-
-fn map_err(e: tick_uplink::Error) -> UplinkError {
-    if e.is_spooled() {
-        UplinkError::Spooled(e.to_string())
-    } else {
-        UplinkError::Other(e.to_string())
-    }
-}
-
-/// A token canceled when `ctx` ends, for as long as the returned guard lives.
-fn token_for(ctx: &Context) -> (CancellationToken, crossbeam_channel::Sender<()>) {
-    let token = CancellationToken::new();
-    let (guard, stop) = crossbeam_channel::bounded::<()>(0);
-    if ctx.is_done() {
-        token.cancel();
-    } else {
-        let (done, t) = (ctx.done(), token.clone());
-        std::thread::spawn(move || {
-            crossbeam_channel::select! {
-                recv(done) -> _ => t.cancel(),
-                recv(stop) -> _ => {}
-            }
-        });
-    }
-    (token, guard)
-}
-
-impl Uplink for ClientUplink {
-    fn enqueue(&self, ev: RunEvent) {
-        self.0.enqueue(ev);
-    }
-
-    fn push_inventory(&self, ctx: &Context, jobs: &[JobSpec]) -> Result<(), UplinkError> {
-        let (token, _guard) = token_for(ctx);
-        self.0
-            .push_inventory_cancellable(jobs.to_vec(), &token)
-            .map_err(map_err)
-    }
-
-    fn run(&self, ctx: &Context, every: Duration) {
-        let (token, _guard) = token_for(ctx);
-        self.0.run(every, token);
-    }
-
-    fn flush(&self, ctx: &Context) -> Result<(), UplinkError> {
-        let (token, _guard) = token_for(ctx);
-        self.0.flush_cancellable(&token).map_err(map_err)
-    }
-
-    fn pending(&self) -> Result<usize, String> {
-        self.0.pending().map_err(|e| e.to_string())
-    }
+    let bin = crate::uplink_proc::helper_path(&|k| std::env::var(k).ok());
+    let u =
+        crate::uplink_proc::ProcessUplink::start(cfg, crate::uplink_proc::command_spawner(bin))?;
+    Ok(Arc::new(u))
 }
 
 #[cfg(test)]
@@ -275,7 +207,28 @@ mod tests {
     }
 
     #[test]
+    fn uplink_reports_a_missing_helper() {
+        let cfg = UplinkConfig {
+            url: "http://127.0.0.1:9".into(),
+            token: "t".into(),
+            spool_dir: "/tmp/x".into(),
+            ..UplinkConfig::default()
+        };
+        let u = crate::uplink_proc::ProcessUplink::start(
+            &cfg,
+            crate::uplink_proc::command_spawner("/nonexistent/tick-uplink".into()),
+        );
+        assert!(u.err().unwrap().contains("start helper"));
+        let _ = new_uplink; // the real factory: needs the built helper binary
+    }
+
+    #[test]
     fn uplink_rejects_bad_config_and_spools_when_unreachable() {
+        use crate::uplink::UplinkError;
+        use crate::uplink_proc::thread_uplink as new_uplink;
+        use std::time::Duration;
+        use tick_api::{JobSpec, RunEvent};
+        use tick_executor::Context;
         let err = new_uplink(&UplinkConfig::default()).err().unwrap();
         assert!(err.contains("uplink"), "{err}");
 

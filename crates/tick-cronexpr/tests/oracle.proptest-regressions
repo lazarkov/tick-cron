@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2b38084670c71cd06f46916f696037dceb99cf90ea91db36da72f71e6387b741 # shrinks to e = Expr { text: "0 1/1 1 * 7", seconds: false, f: [Field { text: "0", set: 1, star: false }, Field { text: "0", set: 1, star: false }, Field { text: "1/1", set: 16777214, star: false }, Field { text: "1", set: 2, star: false }, Field { text: "*", set: 8190, star: true }, Field { text: "7", set: 1, star: false }] }, c = Case { zone: "Europe/Berlin", start: 811904399, nanos: 0 }
+cc 869f482d406cfaec4bf94d150bc963e31684f55a15878ef8d9f15d9c4643411f # shrinks to e = Expr { text: "* 0 1/1 1 * 0,*", seconds: true, f: [Field { text: "*", set: 1152921504606846975, star: true }, Field { text: "0", set: 1, star: false }, Field { text: "1/1", set: 16777214, star: false }, Field { text: "1", set: 2, star: false }, Field { text: "*", set: 8190, star: true }, Field { text: "0,*", set: 127, star: false }] }, c = Case { zone: "Europe/Berlin", start: 1004230800, nanos: 0 }

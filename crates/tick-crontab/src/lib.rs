@@ -243,6 +243,7 @@ pub const KNOWN_ANNOTATION_KEYS: &[&str] = &[
     "expect.stdout~=",
     "late",
     "lock",
+    "mail",
     "name",
     "ping",
     "retries",

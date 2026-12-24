@@ -1,0 +1,3 @@
+# Execute filetraq each 5 minutes.
+# m h dom mon dow user  command
+*/5 * *   *   *   root [ -x /usr/sbin/filetraq ] && /usr/sbin/filetraq

@@ -34,6 +34,49 @@ impl Source {
         }
     }
 
+    /// Like [`Source::read`], but as root a crontab file must pass cron's checks before its
+    /// lines run as anyone (see [`trust`]); returns the content and the account its user jobs
+    /// run as (the file's owner for a `--crontab` file given without one).
+    pub fn read_trusted(&self, app: &App) -> Result<(Vec<u8>, String), String> {
+        if self.path == CRONTAB_L || !tick_executor::is_root() {
+            return Ok((self.read(app)?, self.owner.clone()));
+        }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let open_err = |e: std::io::Error| {
+            format!("open {}: {}", self.path, tick_executor::proc::io_error(&e))
+        };
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(&self.path)
+            .map_err(open_err)?;
+        let m = f.metadata().map_err(open_err)?;
+        let mut owner = self.owner.clone();
+        // A file named with --crontab (no owner from a spool name) runs as whoever owns it,
+        // and like /etc/cron.d it only has to be safe from other writers.
+        let named = self.kind == Kind::User && owner.is_empty();
+        if named {
+            owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(m.uid()))
+                .ok()
+                .flatten()
+                .map(|u| u.name)
+                .ok_or_else(|| format!("{}: owned by unknown uid {}", self.path, m.uid()))?;
+        }
+        let want = match self.kind {
+            Kind::System => 0,
+            Kind::User => nix::unistd::User::from_name(&owner)
+                .ok()
+                .flatten()
+                .map(|u| u.uid.as_raw())
+                .ok_or_else(|| format!("ORPHAN (no passwd entry for {owner})"))?,
+        };
+        let rule = if named { Kind::System } else { self.kind };
+        trust(rule, want, m.uid(), m.mode(), m.nlink(), m.is_file())?;
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut b).map_err(open_err)?;
+        Ok((b, owner))
+    }
+
     /// The file's content (`crontab -l` with no crontab is empty, not an error).
     pub fn read(&self, app: &App) -> Result<Vec<u8>, String> {
         if self.path != CRONTAB_L {
@@ -45,8 +88,7 @@ impl Source {
         if let Some(p) = app.getenv("PATH") {
             cmd.env("PATH", p);
         }
-        let out = cmd
-            .output()
+        let out = tick_executor::supervise::output(&mut cmd)
             .map_err(|e| format!("crontab -l: {}", tick_executor::proc::io_error(&e)))?;
         if out.status.success() {
             return Ok(out.stdout);
@@ -58,22 +100,213 @@ impl Source {
     }
 }
 
+/// Debian cron's checks on a crontab file before root runs its lines (database.c): a regular
+/// file with one link; a system crontab owned by root and not writable by group or others; a
+/// user crontab owned by its user and private to them. Anything else could be a file someone
+/// else planted or can still change. The message matches cron's log wording.
+pub fn trust(
+    kind: Kind,
+    want_uid: u32,
+    uid: u32,
+    mode: u32,
+    nlink: u64,
+    is_file: bool,
+) -> Result<(), String> {
+    if !is_file {
+        return Err("NOT REGULAR".into());
+    }
+    if nlink != 1 {
+        return Err("NUMBER OF HARD LINKS > 1".into());
+    }
+    if uid != want_uid {
+        return Err(format!("WRONG FILE OWNER (uid {uid}, want {want_uid})"));
+    }
+    let bad = if kind == Kind::System { 0o022 } else { 0o077 };
+    if mode & bad != 0 {
+        return Err(format!("BAD FILE MODE ({:o})", mode & 0o7777));
+    }
+    Ok(())
+}
+
+/// Debian cron reads only /etc/cron.d files named like run-parts scripts: letters, digits,
+/// '-' and '_'. So `foo.disabled` or `foo.bak` stays off, as admins expect.
+pub fn valid_system_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Mirrors cron: as root, the system crontabs and every user's spool file; otherwise the current
 /// user's crontab (via `crontab -l`).
+/// The cluster host rule applies here too (see [`Spool`]), so `tick status`, `doctor` and
+/// `shadow` list only the user crontabs this host would run; they never clean the spool.
 pub fn default_sources() -> Vec<Source> {
+    let (mut srcs, dirs) = default_roots();
+    let view = Spool::new(
+        PathBuf::from(CLUSTER_HOST_FILE),
+        Arc::new(tick_executor::hostname),
+        false,
+    );
+    srcs.extend(view.sources(&dirs, &|_| {}));
+    srcs
+}
+
+/// [`default_sources`] before listing the directories: the single files, and the directories
+/// whose files are crontabs (so a file added later is found).
+pub fn default_roots() -> (Vec<Source>, Vec<(PathBuf, Kind)>) {
     if !tick_executor::is_root() {
-        return vec![Source::new(CRONTAB_L, Kind::User)];
+        return (vec![Source::new(CRONTAB_L, Kind::User)], Vec::new());
     }
     let mut srcs = Vec::new();
     if Path::new("/etc/crontab").exists() {
         srcs.push(Source::new("/etc/crontab", Kind::System));
     }
-    srcs.extend(dir_sources(Path::new("/etc/cron.d"), Kind::System));
+    let mut dirs = vec![(PathBuf::from("/etc/cron.d"), Kind::System)];
     for spool in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
         // Debian, RHEL
-        srcs.extend(dir_sources(Path::new(spool), Kind::User));
+        dirs.push((PathBuf::from(spool), Kind::User));
     }
-    srcs
+    (srcs, dirs)
+}
+
+/// cronie's cluster host file, written by `crontab -n` (see [`Spool`]).
+pub const CLUSTER_HOST_FILE: &str = "/var/spool/cron/.cron.hostname";
+
+/// How `tick run` scans the spool directories on every load: cronie's cluster host and the
+/// install temp files a killed `crontab` left behind.
+///
+/// * Cluster: cronie's `crond -c` runs the user crontabs of a (shared) spool only on the host
+///   named in [`CLUSTER_HOST_FILE`]. Tick has no `-c` switch: the file existing is the opt-in.
+///   When it names another host (or is empty: no host), the user crontabs in the spool
+///   directories are not loaded here; system crontabs (/etc/crontab, /etc/cron.d) and
+///   `--crontab` files always are. As root the file must be a regular file owned by root and
+///   not writable by group or others, else it is ignored; an existing file that cannot be read
+///   keeps the user crontabs off (cronie does the same). Each change is logged once.
+/// * Stale temp files: with `clean` (root), `.tick-crontab.<user>.<id>` files older than
+///   [`crate::cmd_crontab::STALE_TEMP_AGE`] are removed from the user spool directories, and
+///   each removal is logged (see [`crate::cmd_crontab::remove_stale_temps`]).
+pub struct Spool {
+    pub cluster_file: PathBuf,
+    /// This host's name, asked on every scan (as cronie calls gethostname).
+    pub hostname: Arc<dyn Fn() -> String + Send + Sync>,
+    /// Remove stale install temp files.
+    pub clean: bool,
+    /// The last cluster note logged, so a state is logged once, not on every scan.
+    last: std::sync::Mutex<Option<String>>,
+}
+
+impl Spool {
+    pub fn new(
+        cluster_file: PathBuf,
+        hostname: Arc<dyn Fn() -> String + Send + Sync>,
+        clean: bool,
+    ) -> Spool {
+        Spool {
+            cluster_file,
+            hostname,
+            clean,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The real system's: [`CLUSTER_HOST_FILE`], gethostname, cleaning as root.
+    pub fn system() -> &'static Spool {
+        static S: std::sync::OnceLock<Spool> = std::sync::OnceLock::new();
+        S.get_or_init(|| {
+            Spool::new(
+                PathBuf::from(CLUSTER_HOST_FILE),
+                Arc::new(tick_executor::hostname),
+                tick_executor::is_root(),
+            )
+        })
+    }
+
+    /// Whether the user crontabs are kept off this host, and the note describing the state
+    /// (`None`: no cluster file).
+    pub fn cluster(&self) -> (bool, Option<String>) {
+        use std::os::unix::fs::MetadataExt;
+        let f = self.cluster_file.display();
+        if tick_executor::is_root() {
+            match std::fs::symlink_metadata(&self.cluster_file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (false, None),
+                Ok(m) if !m.file_type().is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 => {
+                    let why = format!(
+                        "cluster: {f} is not a root-owned, root-only-writable file; ignored"
+                    );
+                    return (false, Some(why));
+                }
+                _ => {}
+            }
+        }
+        match crate::cmd_crontab::read_cluster_host(&self.cluster_file) {
+            Ok(None) => (false, None),
+            Err(e) => (
+                true,
+                Some(format!("cluster: {e}; user crontabs are not run")),
+            ),
+            Ok(Some(h)) => {
+                let me = (self.hostname)();
+                if h == me {
+                    (
+                        false,
+                        Some(format!(
+                            "cluster: {f} names this host ({me}): user crontabs run here"
+                        )),
+                    )
+                } else {
+                    let msg = format!(
+                        "cluster: {f} names host {}, this is {}: user crontabs are not run here",
+                        go::quote(&h),
+                        go::quote(&me)
+                    );
+                    (true, Some(msg))
+                }
+            }
+        }
+    }
+
+    /// The crontab files in `dirs`, in order, after the cluster rule and the cleanup.
+    pub fn sources(&self, dirs: &[(PathBuf, Kind)], logf: &dyn Fn(&str)) -> Vec<Source> {
+        let (skip, note) = self.cluster();
+        {
+            let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+            if *last != note {
+                match &note {
+                    Some(n) => logf(n),
+                    None => logf(&format!(
+                        "cluster: {} is gone: user crontabs run here",
+                        self.cluster_file.display()
+                    )),
+                }
+                *last = note;
+            }
+        }
+        let mut out = Vec::new();
+        for (d, k) in dirs {
+            if *k == Kind::User {
+                if self.clean {
+                    let now = std::time::SystemTime::now();
+                    let age = crate::cmd_crontab::STALE_TEMP_AGE;
+                    for r in crate::cmd_crontab::remove_stale_temps(d, None, None, now, age) {
+                        match r {
+                            Ok(p) => logf(&format!("removed stale crontab temp file {p}")),
+                            Err(e) => logf(&e),
+                        }
+                    }
+                }
+                if skip {
+                    continue;
+                }
+            }
+            out.extend(dir_sources(d, *k));
+        }
+        out
+    }
+}
+
+/// The crontab files in `dirs`, in order.
+pub fn expand_dirs(dirs: &[(PathBuf, Kind)]) -> Vec<Source> {
+    dirs.iter().flat_map(|(d, k)| dir_sources(d, *k)).collect()
 }
 
 /// Lists crontab files in `dir` the way cron does: skipping dotfiles, editor backups and
@@ -90,6 +323,7 @@ pub fn dir_sources(dir: &Path, kind: Kind) -> Vec<Source> {
     names.sort();
     names
         .into_iter()
+        .filter(|(n, _)| kind != Kind::System || valid_system_name(n))
         .filter(|(n, _)| {
             !(n.starts_with('.')
                 || n.ends_with('~')
@@ -103,6 +337,43 @@ pub fn dir_sources(dir: &Path, kind: Kind) -> Vec<Source> {
             owner: if kind == Kind::User { n } else { String::new() },
         })
         .collect()
+}
+
+/// Makes job IDs unique. Two entries named alike get the file name appended, then the whole
+/// source, then their position, round after round until nothing collides: one user must never
+/// be able to choose names that make another user's job collide (the scheduler keeps only the
+/// first of two equal IDs).
+fn disambiguate(jobs: &mut [LoadedJob], warns: &mut Vec<String>) {
+    for round in 0..16 {
+        let mut seen = std::collections::HashMap::new();
+        for j in jobs.iter() {
+            *seen.entry(j.id.clone()).or_insert(0) += 1;
+        }
+        if seen.values().all(|n| *n == 1) {
+            return;
+        }
+        for (i, j) in jobs.iter_mut().enumerate() {
+            if seen[&j.id] < 2 {
+                continue;
+            }
+            let base = Path::new(&j.source)
+                .file_name()
+                .map(|b| b.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let new_id = match round {
+                0 => format!("{}@{base}", j.id),
+                1 => format!("{}@{}", j.id, j.source),
+                _ => format!("{}#{i}.{round}", j.id),
+            };
+            warns.push(format!(
+                "{}: job name {} is used more than once; using {}",
+                j.source,
+                go::quote(&j.id),
+                go::quote(&new_id)
+            ));
+            j.id = new_id;
+        }
+    }
 }
 
 /// The sources named by `--crontab`/`--system`, or the defaults when there are none.
@@ -156,13 +427,14 @@ pub struct Loaded {
 pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
     let mut jobs = Vec::new();
     let mut warns = Vec::new();
+    let mut compiled: HashMap<(String, String), Arc<dyn Schedule>> = HashMap::new();
     let cur = current_account().name;
     let mut read = 0;
     for src in srcs {
-        let data = match src.read(app) {
+        let (data, owner) = match src.read_trusted(app) {
             Ok(d) => d,
             Err(e) => {
-                warns.push(format!("{}: {e}", src.path));
+                warns.push(format!("{}: {e}; skipped", src.path));
                 continue;
             }
         };
@@ -186,7 +458,7 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
             let mut owner = if src.kind == Kind::System {
                 e.user.clone()
             } else {
-                src.owner.clone()
+                owner.clone()
             };
             if owner.is_empty() {
                 owner = cur.clone();
@@ -222,10 +494,19 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
                         }
                     }
                 }
-                if lj.err.is_none() {
+                let key = (lj.entry.schedule.clone(), lj.entry.timezone.clone());
+                if lj.err.is_none()
+                    && let Some(s) = compiled.get(&key)
+                {
+                    // Crontabs repeat schedules ("0 * * * *"): those jobs share one.
+                    lj.schedule = Some(s.clone());
+                } else if lj.err.is_none() {
                     match app.crontab.compile(&lj.entry.schedule, tz.as_ref()) {
                         Ok(Compiled::Reboot) => lj.reboot = true,
-                        Ok(Compiled::Schedule(s)) => lj.schedule = Some(s),
+                        Ok(Compiled::Schedule(s)) => {
+                            compiled.insert(key, s.clone());
+                            lj.schedule = Some(s);
+                        }
                         Err(e) => lj.err = Some(e),
                     }
                 }
@@ -233,27 +514,7 @@ pub fn load_jobs(app: &App, srcs: &[Source]) -> Loaded {
             jobs.push(lj);
         }
     }
-    // Disambiguate duplicate IDs (two entries named alike) with the source line.
-    let mut seen = std::collections::HashMap::new();
-    for j in &jobs {
-        *seen.entry(j.id.clone()).or_insert(0) += 1;
-    }
-    for j in &mut jobs {
-        if seen[&j.id] > 1 {
-            let base = Path::new(&j.source)
-                .file_name()
-                .map(|b| b.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let new_id = format!("{}@{base}", j.id);
-            warns.push(format!(
-                "{}: job name {} is used more than once; using {}",
-                j.source,
-                go::quote(&j.id),
-                go::quote(&new_id)
-            ));
-            j.id = new_id;
-        }
-    }
+    disambiguate(&mut jobs, &mut warns);
     let err = (read == 0 && !srcs.is_empty()).then(|| "no crontab could be read".to_string());
     Loaded {
         jobs,
@@ -269,6 +530,8 @@ pub struct SpecCache {
     accounts: HashMap<String, Account>,
     /// Keyed by owner and the crontab's variables.
     envs: HashMap<(String, Vars), Arc<Vars>>,
+    users: HashMap<String, Arc<str>>,
+    lock_dir: Option<Arc<Path>>,
 }
 
 type Vars = BTreeMap<String, String>;
@@ -296,13 +559,22 @@ impl LoadedJob {
             .entry((self.owner.clone(), self.entry.env.clone()))
             .or_insert_with(|| Arc::new(cron_env(&acct, &self.entry.env)))
             .clone();
+        let user = cache
+            .users
+            .entry(self.owner.clone())
+            .or_insert_with(|| self.owner.as_str().into())
+            .clone();
+        let lock_dir = match &cache.lock_dir {
+            Some(d) if **d == *lock_dir => d.clone(),
+            _ => cache.lock_dir.insert(lock_dir.into()).clone(),
+        };
         let s = Spec {
-            job_id: self.id.clone(),
+            job_id: self.id.as_str().into(),
             command: self.entry.command.clone(),
             stdin: self.entry.stdin.clone(),
             env: Some(env),
-            lock_dir: lock_dir.to_path_buf(),
-            user: self.owner.clone(),
+            lock_dir: (!lock_dir.as_os_str().is_empty()).then_some(lock_dir),
+            user,
             ..Spec::default()
         };
         self.opts.apply(s)
@@ -344,12 +616,16 @@ pub fn scheduler_jobs(loaded: &[LoadedJob], lock_dir: &Path, logf: &dyn Fn(&str)
             logf(&format!("{}: {}: not scheduled: {e}", lj.source, lj.id));
             continue;
         }
+        // One copy of the ID, shared by the job, its spec and the planner.
+        let mut spec = lj.spec_cached(lock_dir, &mut cache);
+        let id = spec.job_id.clone();
+        spec.job_id = id.clone();
         out.push(Job {
-            id: lj.id.clone(),
+            id,
             schedule: lj.schedule.clone(),
             reboot: lj.reboot,
             catch_up: lj.opts.catch_up,
-            spec: lj.spec_cached(lock_dir, &mut cache),
+            spec,
         });
     }
     out
@@ -361,13 +637,176 @@ pub fn last_scheduled(store: Arc<dyn Store>) -> HistoryFn {
         let runs = store
             .runs(&Query {
                 job_id: id.to_string(),
-                limit: 5,
+                limit: 20,
                 ..Query::default()
             })
             .ok()?;
+        // Only Tick's own runs count: `tick shadow --record` writes cron's runs and the fires
+        // cron missed (IDs "obs-…") into the same journal, and those must not look like runs
+        // `tick run` already handled (or skipped) when switching from cron.
         runs.iter()
-            .filter(|r| r.status != RunStatus::Observed)
+            .filter(|r| r.status != RunStatus::Observed && !r.id.starts_with("obs-"))
             .filter_map(|r| r.scheduled)
             .max()
     })
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn spool(dir: &Path, host: &'static str, clean: bool) -> Spool {
+        Spool::new(
+            dir.join(".cron.hostname"),
+            Arc::new(move || host.to_string()),
+            clean,
+        )
+    }
+
+    fn names(srcs: &[Source]) -> Vec<String> {
+        srcs.iter()
+            .map(|s| {
+                Path::new(&s.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// `(dirs, log)`: a user spool with alice's crontab and a system dir with one file.
+    fn setup(root: &Path) -> Vec<(PathBuf, Kind)> {
+        let (u, sys) = (root.join("crontabs"), root.join("cron.d"));
+        std::fs::create_dir(&u).unwrap();
+        std::fs::create_dir(&sys).unwrap();
+        std::fs::write(u.join("alice"), "* * * * * a\n").unwrap();
+        std::fs::write(sys.join("job"), "* * * * * root b\n").unwrap();
+        vec![(u, Kind::User), (sys, Kind::System)]
+    }
+
+    #[test]
+    fn cluster_host_file_keeps_user_crontabs_off_other_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = setup(dir.path());
+        let log = Mutex::new(Vec::<String>::new());
+        let logf = |m: &str| log.lock().unwrap().push(m.to_string());
+        let s = spool(dir.path(), "web1", false);
+
+        // No file: everything, nothing logged.
+        assert_eq!(names(&s.sources(&dirs, &logf)), ["alice", "job"]);
+        assert!(log.lock().unwrap().is_empty());
+
+        // Another host: only the system crontab; logged once.
+        std::fs::write(&s.cluster_file, "web2\n").unwrap();
+        assert_eq!(names(&s.sources(&dirs, &logf)), ["job"]);
+        assert_eq!(names(&s.sources(&dirs, &logf)), ["job"]);
+        let l = std::mem::take(&mut *log.lock().unwrap());
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert!(
+            l[0].contains("names host \"web2\", this is \"web1\""),
+            "{l:?}"
+        );
+
+        // An empty name is no host at all.
+        std::fs::write(&s.cluster_file, "\n").unwrap();
+        assert_eq!(names(&s.sources(&dirs, &logf)), ["job"]);
+
+        // This host.
+        std::fs::write(&s.cluster_file, "web1\n").unwrap();
+        assert_eq!(names(&s.sources(&dirs, &logf)), ["alice", "job"]);
+        assert!(
+            log.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains("user crontabs run here")
+        );
+
+        // Gone again.
+        std::fs::remove_file(&s.cluster_file).unwrap();
+        assert_eq!(names(&s.sources(&dirs, &logf)), ["alice", "job"]);
+        assert!(log.lock().unwrap().last().unwrap().contains("is gone"));
+    }
+
+    #[test]
+    fn cluster_file_that_is_a_symlink_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = setup(dir.path());
+        let s = spool(dir.path(), "web1", false);
+        let other = dir.path().join("other");
+        std::fs::write(&other, "web2\n").unwrap();
+        std::os::unix::fs::symlink(&other, &s.cluster_file).unwrap();
+        let log = Mutex::new(Vec::<String>::new());
+        let got = names(&s.sources(&dirs, &|m: &str| log.lock().unwrap().push(m.into())));
+        if tick_executor::is_root() {
+            // Untrusted: ignored, everything runs.
+            assert_eq!(got, ["alice", "job"]);
+            assert!(
+                log.lock().unwrap()[0].contains("ignored"),
+                "{:?}",
+                log.lock().unwrap()
+            );
+        } else {
+            // Unreadable through O_NOFOLLOW: fail closed, like cronie.
+            assert_eq!(got, ["job"]);
+        }
+    }
+
+    #[test]
+    fn stale_install_temps_are_removed_when_cleaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = setup(dir.path());
+        let (u, sys) = (&dirs[0].0, &dirs[1].0);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let mk = |d: &Path, n: &str, aged: bool| {
+            let p = d.join(n);
+            let f = std::fs::File::create(&p).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        };
+        mk(u, ".tick-crontab.alice.1.0.ff", true); // stale: removed
+        mk(u, ".tick-crontab.bob.2.0.aa", false); // fresh: kept
+        mk(u, ".tick-crontab.junk", true); // not the pattern: kept
+        mk(u, ".other.1.0.ff", true);
+        mk(sys, ".tick-crontab.alice.1.0.ff", true); // system dir: untouched
+        // A symlink with the pattern's name is neither followed nor removed.
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, u.join(".tick-crontab.alice.3.0.ee")).unwrap();
+
+        let log = Mutex::new(Vec::<String>::new());
+        let logf = |m: &str| log.lock().unwrap().push(m.to_string());
+        // Not cleaning: nothing removed.
+        spool(dir.path(), "h", false).sources(&dirs, &logf);
+        assert!(u.join(".tick-crontab.alice.1.0.ff").exists());
+
+        let srcs = spool(dir.path(), "h", true).sources(&dirs, &logf);
+        assert_eq!(names(&srcs), ["alice", "job"]);
+        let mut left: Vec<String> = std::fs::read_dir(u)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".other.1.0.ff",
+                ".tick-crontab.alice.3.0.ee",
+                ".tick-crontab.bob.2.0.aa",
+                ".tick-crontab.junk",
+                "alice"
+            ]
+        );
+        assert!(sys.join(".tick-crontab.alice.1.0.ff").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert!(
+            l[0].contains("removed stale crontab temp file")
+                && l[0].contains(".tick-crontab.alice.1.0.ff")
+        );
+    }
 }

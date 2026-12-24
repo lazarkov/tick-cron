@@ -48,11 +48,12 @@ pub fn list_processes() -> Result<Vec<Process>, String> {
     if let Ok(p) = proc_processes(Path::new("/proc")) {
         return Ok(p);
     }
-    let out = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "comm="])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = tick_executor::supervise::output(
+        std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "comm="])
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("ps: {}", out.status));
     }

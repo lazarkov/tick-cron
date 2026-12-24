@@ -1,0 +1,1 @@
+*/2	* * * *	root	[ -e /usr/bin/ceph-info ] && /usr/bin/ceph-info

@@ -14,6 +14,11 @@ path = "src/lib.rs"
 name = "tick"
 path = "src/main.rs"
 
+[features]
+# Run user jobs through PAM (service "cron"); see tick-executor's `pam` feature. Linux, needs
+# libpam0g-dev / pam-devel to build.
+pam = ["tick-executor/pam"]
+
 [dependencies]
 tick-api.workspace = true
 tick-assert.workspace = true
@@ -24,14 +29,16 @@ tick-doctor.workspace = true
 tick-shadow.workspace = true
 tick-cronexpr.workspace = true
 tick-crontab.workspace = true
-tick-uplink.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 crossbeam-channel.workspace = true
 signal-hook = "0.3"
+nix = { version = "0.30", features = ["poll", "inotify", "user", "fs"] }
 
 [dev-dependencies]
+# The helper's server, run on threads in tests (the agent itself only spawns the helper).
+tick-uplink.workspace = true
 # The end-to-end tests run tickd's router in process.
 tick-controlplane.workspace = true
 tokio = { workspace = true }

@@ -23,6 +23,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("backoff", "30s"),
     ("timeout", "2h"),
     ("lock", "false"),
+    ("mail", "failure"),
     ("catchup", "true"),
     ("alert", "slack:#ops"),
     ("late", "15m"),

@@ -1,0 +1,22 @@
+#!/bin/sh
+# postinst for tickd. tickd.service stays disabled until the admin enables it.
+set -e
+
+case "$1" in
+configure)
+	deb-systemd-helper update-state tickd.service >/dev/null || true
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		if [ -n "$2" ]; then
+			deb-systemd-invoke try-restart tickd.service >/dev/null || true
+		fi
+	fi
+	;;
+abort-upgrade | abort-remove | abort-deconfigure) ;;
+*)
+	echo "postinst called with unknown argument '$1'" >&2
+	exit 1
+	;;
+esac
+
+exit 0

@@ -20,6 +20,7 @@ use crate::uplink::*;
 use crate::*;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use tick_executor::Context;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -335,6 +336,32 @@ PATH=/usr/local/bin:/usr/bin:/bin
 ";
 
 #[test]
+fn jobs_share_schedules_ids_and_settings() {
+    let t = TestApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crontab");
+    write(
+        &path,
+        "0 * * * * a\n0 * * * * b\nCRON_TZ=UTC\n0 * * * * c\n5 * * * * d\n",
+    );
+    let l = load_jobs(&t.app, &[Source::new(&p(&path), Kind::User)]);
+    let jobs = scheduler_jobs(&l.jobs, dir.path(), &|_| {});
+    assert_eq!(jobs.len(), 4);
+    let sched = |i: usize| jobs[i].schedule.clone().unwrap();
+    assert!(Arc::ptr_eq(&sched(0), &sched(1)), "same schedule and zone");
+    assert!(!Arc::ptr_eq(&sched(0), &sched(2)), "another zone");
+    assert!(!Arc::ptr_eq(&sched(0), &sched(3)));
+    for j in &jobs {
+        assert!(Arc::ptr_eq(&j.id, &j.spec.job_id));
+        assert!(Arc::ptr_eq(
+            j.spec.lock_dir.as_ref().unwrap(),
+            jobs[0].spec.lock_dir.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&j.spec.user, &jobs[0].spec.user));
+    }
+}
+
+#[test]
 fn load_jobs_with_real_parser() {
     let t = TestApp::new();
     let dir = tempfile::tempdir().unwrap();
@@ -379,7 +406,7 @@ fn load_jobs_with_real_parser() {
         );
         assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/bash"));
         assert!(j.spec.lock);
-        if j.id == "nightly-db" {
+        if &*j.id == "nightly-db" {
             assert_eq!(j.spec.timeout, Duration::from_secs(7200));
             assert!(j.catch_up);
         }
@@ -436,7 +463,7 @@ fn cmd_run_errors() {
     let bad_journal = p(&dir.path().join("no").join("such\0").join("j"));
     let cases: Vec<(Vec<&str>, i32)> = vec![
         (vec!["--nope"], 2),
-        (vec!["--server", "http://x"], 1), // no token
+        (vec!["--server", "https://x"], 1), // no token
         (
             vec!["--server", "ftp://x", "--token", "t", "--spool", &sp],
             1,
@@ -505,6 +532,59 @@ fn daemon_without_server() {
     assert_eq!(runs[0].status, RunStatus::Succeeded);
     assert_eq!(runs[0].host, "h");
     assert_eq!(runs[0].stdout_tail.trim(), "tock");
+}
+
+/// Linux: an edited crontab and a new file in a crontab directory reload at once, with no
+/// SIGHUP and no polling.
+#[cfg(target_os = "linux")]
+#[test]
+fn file_notifications_reload_edits_and_new_crontabs() {
+    let t = TestApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    let tab = dir.path().join("crontab");
+    let cron_d = dir.path().join("cron.d");
+    write(&tab, "# tick: name=a\n0 * * * * true\n");
+    let (logs_tx, logs_rx) = crossbeam_channel::unbounded::<String>();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let mut d = Daemon::new(
+        vec![Source::new(&p(&tab), Kind::User)],
+        dir.path().join("j.db"),
+        dir.path().join("locks"),
+        Arc::new(move |m: &str| {
+            let _ = logs_tx.send(m.trim().to_string());
+        }),
+    );
+    d.dirs = vec![(cron_d.clone(), Kind::System)]; // created later
+    d.changes = Some(crate::Changes::new().expect("inotify"));
+    d.reload_every = Duration::from_secs(3600);
+    d.started = Some(started_tx);
+    let scope_changes = d.changes.clone().unwrap();
+    let pump = std::thread::spawn(move || {
+        for _ in 0..400 {
+            scope_changes.pump(); // what the signal thread does
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let ctx = Context::new();
+    let (app, c2) = (t.app.clone(), ctx.clone());
+    let done = std::thread::spawn(move || d.run(&app, &c2));
+    started_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    write(
+        &tab,
+        "# tick: name=a\n0 * * * * true\n# tick: name=b\n0 * * * * true\n",
+    );
+    wait_log(&logs_rx, "scheduler: reloaded 2 job(s)");
+    std::fs::create_dir(&cron_d).unwrap();
+    write(
+        &cron_d.join("extra"),
+        "# tick: name=c\n0 * * * * root true\n",
+    );
+    wait_log(&logs_rx, "scheduler: reloaded 3 job(s)");
+
+    ctx.cancel();
+    done.join().unwrap().unwrap();
+    drop(pump);
 }
 
 fn wait_log(logs: &crossbeam_channel::Receiver<String>, want: &str) {
@@ -781,13 +861,13 @@ fn uplink_config_cases() {
     };
     assert_eq!(parse(&t, &[]), Ok(None));
     assert!(
-        parse(&t, &["--server", "http://x"])
+        parse(&t, &["--server", "https://x"])
             .unwrap_err()
             .contains("needs a token")
     );
     let c = parse(
         &t,
-        &["--server", "http://x", "--token", "t1", "--host", "h1"],
+        &["--server", "https://x", "--token", "t1", "--host", "h1"],
     )
     .unwrap()
     .unwrap();
@@ -800,7 +880,7 @@ fn uplink_config_cases() {
         &t,
         &[
             "--server",
-            "http://x",
+            "https://x",
             "--token",
             "t1",
             "--token-file",
@@ -817,7 +897,7 @@ fn uplink_config_cases() {
     );
     let missing = p(&dir.path().join("nope"));
     assert!(
-        parse(&t, &["--server", "http://x", "--token-file", &missing])
+        parse(&t, &["--server", "https://x", "--token-file", &missing])
             .unwrap_err()
             .contains("--token-file")
     );
@@ -955,7 +1035,7 @@ fn job_spec_view() {
 
 fn test_cfg(spool: &Path) -> UplinkConfig {
     UplinkConfig {
-        url: "http://tickd.test".into(),
+        url: "https://tickd.test".into(),
         host: "web1".into(),
         token: "tkh_test".into(),
         spool_dir: spool.to_path_buf(),
@@ -1612,4 +1692,101 @@ fn end_to_end() {
     // ok ran at 10:05 and 12:00; 11:55, while the agent was down, is only recorded as missed.
     drop(st);
     assert_eq!(cp.runs_of("web1:ok").len(), 3);
+}
+
+#[test]
+fn crontab_files_must_pass_crons_checks() {
+    use crate::jobs::{trust, valid_system_name};
+    assert_eq!(trust(Kind::System, 0, 0, 0o100644, 1, true), Ok(()));
+    assert!(
+        trust(Kind::System, 0, 0, 0o100664, 1, true)
+            .unwrap_err()
+            .contains("BAD FILE MODE")
+    );
+    assert!(
+        trust(Kind::System, 0, 1000, 0o100644, 1, true)
+            .unwrap_err()
+            .contains("WRONG FILE OWNER")
+    );
+    assert_eq!(trust(Kind::User, 1000, 1000, 0o100600, 1, true), Ok(()));
+    assert!(trust(Kind::User, 1000, 1000, 0o100640, 1, true).is_err());
+    assert!(trust(Kind::User, 1000, 1001, 0o100600, 1, true).is_err());
+    assert!(
+        trust(Kind::User, 1000, 1000, 0o100600, 2, true)
+            .unwrap_err()
+            .contains("HARD LINKS")
+    );
+    assert!(trust(Kind::User, 1000, 1000, 0o100600, 1, false).is_err());
+
+    for ok in ["php", "e2scrub_all", "0hourly", "sysstat-1"] {
+        assert!(valid_system_name(ok), "{ok}");
+    }
+    for bad in ["foo.disabled", "foo.bak", "x.dpkg-old", ""] {
+        assert!(!valid_system_name(bad), "{bad}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for n in ["keep", "off.disabled"] {
+        write(&dir.path().join(n), "* * * * * root true\n");
+    }
+    let names: Vec<_> = crate::jobs::dir_sources(dir.path(), Kind::System)
+        .into_iter()
+        .map(|s| s.path)
+        .collect();
+    assert_eq!(names, vec![p(&dir.path().join("keep"))]);
+    // User spools keep dotted login names.
+    write(&dir.path().join("j.doe"), "");
+    assert!(
+        crate::jobs::dir_sources(dir.path(), Kind::User)
+            .iter()
+            .any(|s| s.owner == "j.doe")
+    );
+}
+
+#[test]
+fn one_user_cannot_crowd_out_anothers_job_names() {
+    // alice's file sorts first and claims bob's name and its first-round rename.
+    let t = TestApp::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = (dir.path().join("alice"), dir.path().join("bob"));
+    write(
+        &alice,
+        "# tick: name=db-backup\n* * * * * true\n# tick: name=db-backup@bob\n* * * * * true\n",
+    );
+    write(&bob, "# tick: name=db-backup\n0 2 * * * backup\n");
+    let l = load_jobs(
+        &t.app,
+        &[
+            Source::new(&p(&alice), Kind::User),
+            Source::new(&p(&bob), Kind::User),
+        ],
+    );
+    let ids: std::collections::HashSet<_> = l.jobs.iter().map(|j| j.id.clone()).collect();
+    assert_eq!(
+        ids.len(),
+        l.jobs.len(),
+        "duplicate IDs left: {:?}",
+        l.jobs.iter().map(|j| &j.id).collect::<Vec<_>>()
+    );
+    assert_eq!(l.jobs.len(), 3, "{:?}", l.warnings);
+    assert!(l.jobs.iter().any(|j| j.entry.command == "backup"));
+}
+
+#[test]
+fn shadow_records_are_not_run_history() {
+    use tick_journal::Store;
+    let d = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> =
+        Arc::new(tick_journal::Sqlite::open(&d.path().join("j.db")).unwrap());
+    let at = |s: i64| jiff::Timestamp::from_second(s).unwrap();
+    // What `tick shadow --record` writes for a fire cron missed (ID "obs-…").
+    let missed = tick_shadow::missed_run("j", "h", at(5000), at(5000));
+    assert!(missed.id.starts_with("obs-"));
+    let mut own = missed.clone();
+    own.id = "run-1".into();
+    own.scheduled = Some(at(1000));
+    own.started = at(1000);
+    own.status = tick_api::RunStatus::Succeeded;
+    store.put(&own).unwrap();
+    store.put(&missed).unwrap();
+    assert_eq!(crate::jobs::last_scheduled(store)("j"), Some(at(1000)));
 }

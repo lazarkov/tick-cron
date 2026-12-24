@@ -5,20 +5,23 @@
 //! ([`cron_env`]). A timeout or cancellation sends SIGTERM to the whole group, then SIGKILL after
 //! [`Local::kill_grace`]. With [`Spec::lock`], a non-blocking `flock` on a per-job file skips a
 //! run whose previous run still holds it. Failed and timed-out attempts are retried with
-//! exponential backoff. Output is captured in capped [`Tail`] buffers.
+//! exponential backoff. Output is captured in capped [`Tail`] buffers. With a [`Mailer`] set on
+//! [`Local`], a run's output is mailed as cron does with `MAILTO` (see [`mail`]).
 //!
 //! `unsafe` is denied crate-wide except in the small `privdrop` module (Linux user switching
 //! in a `pre_exec` closure).
 #![deny(unsafe_code)]
 
+pub mod accounts;
 mod alloc;
 pub mod context;
 mod env;
+pub mod helper;
 mod lock;
-#[cfg(not(target_vendor = "apple"))]
+pub mod mail;
 mod privdrop;
 pub mod proc;
-mod supervise;
+pub mod supervise;
 mod tail;
 
 pub use alloc::{clean_file_mappings, limit_malloc_arenas, release_free_memory};
@@ -28,6 +31,8 @@ pub use env::{
     process_env,
 };
 pub use lock::{LockError, LockGuard, acquire_lock, hex, lock_path};
+pub use mail::{MailWhen, Mailer};
+pub use supervise::adopt_orphans;
 use supervise::{Limits, Pipes, supervise};
 pub use tail::Tail;
 
@@ -36,7 +41,7 @@ use proc::WaitError;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -108,7 +113,8 @@ impl Write for SharedBuf {
 /// Everything needed to run a job once (possibly with retries).
 #[derive(Clone, Debug, Default)]
 pub struct Spec {
-    pub job_id: String,
+    /// Shared with the scheduler's job and planner entries: one copy per job.
+    pub job_id: Arc<str>,
     pub command: String,
     pub stdin: String,
     /// Default: `env["SHELL"]`, else `/bin/sh`.
@@ -124,15 +130,18 @@ pub struct Spec {
     pub backoff: Duration,
     /// Skip if a previous run of `job_id` still holds the lock.
     pub lock: bool,
-    /// Where lock files live (default `$TMPDIR/tick-locks`).
-    pub lock_dir: PathBuf,
+    /// Where lock files live (`None`: `$TMPDIR/tick-locks`). Shared by the jobs of a crontab.
+    pub lock_dir: Option<Arc<Path>>,
     /// Bytes kept per stream (tail), default [`DEFAULT_MAX_OUTPUT`].
     pub max_output: usize,
     /// Runs the job as this account (system crontab user column). Switching users needs root;
     /// empty or the current user runs as the current process.
-    pub user: String,
+    pub user: Arc<str>,
     /// `expect.*` annotations, evaluated after each attempt (see `tick_assert`).
     pub expect: BTreeMap<String, String>,
+    /// When the run's output is mailed (the `mail=` annotation). Only matters if the executor
+    /// has a [`Mailer`]; default [`MailWhen::Output`], cron's behaviour.
+    pub mail: MailWhen,
     /// Also receive the live output, if set.
     pub stdout: Option<Output>,
     pub stderr: Option<Output>,
@@ -171,6 +180,9 @@ pub struct Local {
     /// How long to wait for output pipes held open by background grandchildren after the shell
     /// itself has exited (default 5s).
     pub wait_delay: Duration,
+    /// Mails each run's output as cron does with `MAILTO` (see [`mail`]). `None` (the default)
+    /// mails nothing: only `tick run` sets it, since `tick exec` runs under a cron that mails.
+    pub mailer: Option<Arc<Mailer>>,
 }
 
 /// The host name of this machine (empty if unknown).
@@ -181,6 +193,9 @@ pub fn hostname() -> String {
 }
 
 /// Whether this process runs as root (effective uid 0).
+/// Root's default lock directory (beside its journal in /var/lib/tick).
+pub const ROOT_LOCK_DIR: &str = "/var/lib/tick/locks";
+
 pub fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
@@ -258,8 +273,13 @@ pub fn with_defaults(mut s: Spec) -> Spec {
     if s.max_output == 0 {
         s.max_output = DEFAULT_MAX_OUTPUT;
     }
-    if s.lock_dir.as_os_str().is_empty() {
-        s.lock_dir = std::env::temp_dir().join("tick-locks");
+    if s.lock_dir.is_none() {
+        // Root never defaults to $TMPDIR, a directory every user can write to.
+        s.lock_dir = Some(if is_root() {
+            Path::new(ROOT_LOCK_DIR).into()
+        } else {
+            std::env::temp_dir().join("tick-locks").into()
+        });
     }
     s
 }
@@ -292,6 +312,20 @@ impl Executor for Local {
     /// anything other than success.
     fn run(&self, ctx: &Context, spec: &Spec, scheduled: Timestamp) -> Run {
         let s = with_defaults(spec.clone());
+        mail::take_output(); // nothing left over from an earlier run on this thread
+        let r = self.run_spec(ctx, &s, scheduled);
+        // After the lock is released, and only queued (sendmail runs on the mailer's own
+        // thread): a slow MTA must neither delay the run's record nor look like overlap.
+        if let Some(m) = &self.mailer {
+            m.deliver(&s, &r, &r.host, mail::take_output().as_deref());
+        }
+        r
+    }
+}
+
+impl Local {
+    /// [`Executor::run`] for a spec with defaults filled in, without mailing.
+    fn run_spec(&self, ctx: &Context, s: &Spec, scheduled: Timestamp) -> Run {
         let mut base = blank_run(&s.job_id, &self.host_name());
         base.scheduled = Some(scheduled);
         base.attempt = 1;
@@ -300,7 +334,7 @@ impl Executor for Local {
             return self.finish_early(base, RunStatus::Failed, "empty command".to_string());
         }
         let _guard = if s.lock {
-            let path = lock_path(&s.lock_dir, &s.job_id);
+            let path = lock_path(s.lock_dir.as_deref().unwrap_or(Path::new("")), &s.job_id);
             match acquire_lock(&path) {
                 Ok(g) => Some(g),
                 Err(LockError::Held) => {
@@ -322,7 +356,7 @@ impl Executor for Local {
         let max_attempts = s.retries.saturating_add(1);
         let mut attempt = 1;
         loop {
-            let mut r = self.attempt(ctx, &s, &base, attempt);
+            let mut r = self.attempt(ctx, s, &base, attempt);
             let retryable = matches!(r.status, RunStatus::Failed | RunStatus::TimedOut);
             if !retryable || attempt >= max_attempts || ctx.is_done() {
                 if attempt > 1 {
@@ -404,22 +438,62 @@ impl Local {
 
         let stdout = Tail::new(s.max_output);
         let stderr = Tail::new(s.max_output);
+        // Both streams in arrival order, only for a run that will be mailed (see `mail`).
+        let both = mail::Combined::start(self.mailer.as_deref(), s);
         let mut cmd = Command::new(&s.shell);
         cmd.arg("-c")
             .arg(&s.command)
             .env_clear()
             .envs(s.env.iter().flat_map(|e| e.iter()))
-            .current_dir(&s.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        proc::set_process_group(&mut cmd);
-        match proc::credential_for(&s.user) {
+        let cred = match proc::credential_for(&s.user) {
             Err(e) => return self.fail_attempt(r, e),
-            Ok(Some(cred)) => proc::apply_credential(&mut cmd, &cred),
-            Ok(None) => {}
+            Ok(c) => c,
+        };
+        if cred.is_some()
+            && let Err(e) = accounts::check(&s.user)
+        {
+            // What cron's PAM account stack (pam_unix) refuses, even without PAM.
+            return self.fail_attempt(r, e);
         }
-        let mut child = match cmd.spawn() {
+        // With PAM, a wrapper process opens the session and starts the job (see helper::pam).
+        #[cfg(all(feature = "pam", target_os = "linux"))]
+        let mut pam_status = None;
+        #[cfg(all(feature = "pam", target_os = "linux"))]
+        let pam = cred.is_some() && helper::pam_enabled();
+        #[cfg(all(feature = "pam", target_os = "linux"))]
+        if pam {
+            match helper::pam::command(s, &s.user) {
+                Ok((c, pipes)) => {
+                    cmd = c;
+                    cmd.stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    pam_status = Some(pipes);
+                }
+                Err(e) => return self.fail_attempt(r, format!("start: pam: {e}")),
+            }
+        }
+        proc::set_process_group(&mut cmd);
+        #[cfg(not(all(feature = "pam", target_os = "linux")))]
+        let pam = false;
+        match &cred {
+            // With PAM the wrapper switches users itself, after opening the session as root.
+            Some(_) if pam => {}
+            // The directory (the user's HOME, which the crontab may set) is entered as the
+            // user, after the switch, as cron does: never resolved with root's rights.
+            Some(cred) => proc::apply_credential_in(&mut cmd, cred, Path::new(&s.dir)),
+            None => {
+                cmd.current_dir(&s.dir);
+            }
+        }
+        let spawned = supervise::spawn(&mut cmd);
+        // The wrapper has its copy of the status pipe; ours must close so reading ends.
+        #[cfg(all(feature = "pam", target_os = "linux"))]
+        let pam_status = pam_status.map(helper::pam::Prepared::spawned);
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 return self.fail_attempt(
@@ -449,6 +523,7 @@ impl Local {
                 stdin: s.stdin.as_bytes(),
                 out: (&stdout, s.stdout.as_ref()),
                 err: (&stderr, s.stderr.as_ref()),
+                both: both.tail(),
             },
             ctx,
             Limits {
@@ -460,6 +535,11 @@ impl Local {
         r.finished = Some(self.now());
         r.stdout_tail = stdout.to_string();
         r.stderr_tail = stderr.to_string();
+        #[cfg(all(feature = "pam", target_os = "linux"))]
+        if let Some(why) = pam_status.and_then(helper::pam::read_status) {
+            // PAM refused (or the job could not start): the wrapper's exit status is not the job's.
+            return self.fail_attempt(r, why);
+        }
         let (code, reason) = proc::exit_info(waited.status, waited.err.as_ref());
         r.exit_code = code;
         r.reason = reason;
@@ -486,7 +566,13 @@ impl Local {
             }
         }
         if !timed_out && !canceled && !s.expect.is_empty() {
-            tick_assert::apply(&mut r, &s.expect, self.now());
+            match &cred {
+                // expect.file is checked with the job user's rights, not root's.
+                Some(c) => tick_assert::apply_with(&mut r, &s.expect, self.now(), &|p| {
+                    helper::newest_match_as(&s.user, c, p)
+                }),
+                None => tick_assert::apply(&mut r, &s.expect, self.now()),
+            }
         }
         r
     }

@@ -1,0 +1,70 @@
+# Tick in replace mode: runs every crontab on the host, as crond does.
+#
+# Installed disabled. Turning it on is a deliberate switch away from cron (two daemons reading
+# the same crontabs run every job twice):
+#
+#   tick validate /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*
+#   systemctl disable --now cron && systemctl enable --now tick
+#   (RHEL: crond instead of cron, and /var/spool/cron/* for the user crontabs)
+#
+# Rollback: systemctl disable --now tick && systemctl enable --now cron  (see rollback.md)
+#
+# Settings: /etc/default/tick (TICK_JOURNAL, TICK_SERVER, TICK_TOKEN_FILE, TICK_ARGS, ...).
+[Unit]
+Description=Tick cron daemon (replace mode: runs the system and user crontabs)
+Documentation=file:///usr/share/doc/tick/migration.md man:tick(1)
+After=remote-fs.target nss-user-lookup.target network.target time-sync.target
+Wants=nss-user-lookup.target
+# Never alongside a cron daemon: starting tick stops cron, starting cron stops tick.
+Conflicts=cron.service crond.service cronie.service
+
+[Service]
+Type=simple
+# Defaults that /etc/default/tick may override: the journal, its locks and the report spool
+# under /var/lib/tick (not root's ~/.local/state).
+Environment=TICK_JOURNAL=/var/lib/tick/journal.db
+EnvironmentFile=-/etc/default/tick
+# No arguments: as root tick reads /etc/crontab, /etc/cron.d/* and every user crontab in
+# /var/spool/cron/crontabs (Debian) and /var/spool/cron (RHEL), and watches them for edits.
+ExecStart=/usr/bin/tick run $TICK_ARGS
+# SIGHUP re-reads every crontab at once.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# /var/lib/tick, mode 0700: run output in the journal can be sensitive.
+StateDirectory=tick
+StateDirectoryMode=0700
+
+# Stopping: SIGTERM goes to tick alone (mixed), which stops scheduling, lets running jobs
+# finish for up to 30 s, then terminates their process groups (SIGTERM, SIGKILL 5 s later).
+# The default (control-group) would SIGTERM every job at the same moment as tick, skipping
+# that grace. After TimeoutStopSec systemd SIGKILLs whatever is left in the cgroup.
+# (Debian's cron.service uses KillMode=process and leaves jobs running orphaned; tick does not,
+# because an orphaned job's run would never be journaled and its overlap lock would be lost.)
+KillMode=mixed
+TimeoutStopSec=60s
+# Jobs expect the default SIGPIPE action (`yes | head` must end), as under cron.
+IgnoreSIGPIPE=no
+# Job output is captured into the journal; tick's own log lines go to the systemd journal.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tick
+
+# Hardening, deliberately minimal. tick runs arbitrary commands for arbitrary users, so it needs
+# what crond needs: root, setuid/setgid/setgroups to switch to each crontab's owner, and the
+# rest of the system exactly as those users see it. Left out on purpose, each one breaks
+# ordinary cron jobs:
+#   NoNewPrivileges        jobs running sudo, su, ping, passwd or other setuid programs
+#   ProtectSystem/Home     backups, logrotate, certbot, apt and jobs writing in /home, /etc, /usr
+#   PrivateTmp             jobs sharing files in /tmp with services and logins
+#   ProtectKernelTunables  `echo ... > /proc/sys/...` and sysctl jobs
+#   ProtectClock           ntpdate/hwclock jobs
+#   CapabilityBoundingSet  root jobs that need any capability (mount, chown, kill, bind)
+#   RestrictAddressFamilies, PrivateNetwork, SystemCallFilter, MemoryDenyWriteExecute
+#                          network jobs, JIT runtimes (Java, node, Python extensions)
+# Also left out: OOMScoreAdjust, Nice, Limit* and the like. Jobs inherit them, and they should
+# get exactly the limits they had under cron.service (systemd's defaults).
+
+[Install]
+WantedBy=multi-user.target

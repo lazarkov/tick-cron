@@ -9,10 +9,13 @@
 #![forbid(unsafe_code)]
 
 pub mod cron_adapter;
+pub mod destinations;
 pub mod duration;
+pub mod email;
 pub mod engine;
 pub mod memstore;
 pub mod notify;
+pub mod pagerduty;
 pub mod schedule;
 pub mod server;
 pub mod sqlite;
@@ -20,14 +23,18 @@ pub mod store;
 pub mod storetest;
 #[cfg(test)]
 mod testutil;
+pub mod ui;
 
 pub use cron_adapter::CronNextFire;
+pub use destinations::Destinations;
+pub use email::{EmailConfig, EmailNotifier, SmtpSecurity};
 pub use engine::{Engine, EngineConfig, EngineError};
 pub use memstore::MemStore;
 pub use notify::{
-    AsyncNotifier, Event, NopNotifier, Notification, Notifier, NotifyError, Retry, Router,
-    SlackNotifier, WebhookNotifier,
+    AsyncNotifier, DestinationList, Event, NamedDestination, NopNotifier, Notification, Notifier,
+    NotifyError, Retry, RouteInfo, RoutePlan, Router, SlackNotifier, WebhookNotifier,
 };
+pub use pagerduty::PagerDutyNotifier;
 pub use schedule::{NextFire, ScheduleError};
 pub use server::{ServerConfig, router};
 pub use sqlite::SqliteStore;

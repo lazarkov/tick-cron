@@ -199,10 +199,15 @@ async fn slack_payload() {
 async fn router() {
     let slack = Hook::start(0, 0).await;
     let web = Arc::new(Recorder::default());
+    let mail = Arc::new(Recorder::default());
+    let pd = Arc::new(Recorder::default());
     let r = Router {
         webhook: Some(web.clone()),
         slack: Some(SlackNotifier::new(&slack.url, "")),
+        email: Some(mail.clone()),
+        pagerduty: Some(pd.clone()),
         default: "webhook".into(),
+        ..Default::default()
     };
 
     let mut n = test_notification();
@@ -236,12 +241,55 @@ async fn router() {
     r.notify(&n).await.unwrap();
     assert_eq!(slack.calls(), before, "none route delivered");
 
-    n.job.annotations = [("alert".to_string(), "pagerduty:svc".to_string())].into();
-    let err = r.notify(&n).await.unwrap_err();
+    n.job.annotations = [("alert".to_string(), "email, pagerduty".to_string())].into();
+    web.reset();
+    r.notify(&n).await.unwrap();
     assert!(
-        err.0.contains("unknown alert route \"pagerduty:svc\""),
-        "unknown route err = {err}"
+        mail.all().len() == 1 && pd.all().len() == 1 && web.all().is_empty(),
+        "email+pagerduty route: email={} pagerduty={}",
+        mail.all().len(),
+        pd.all().len()
     );
+
+    for (arg, want) in [
+        (
+            "email:boss@example.com",
+            "unknown email destination \"boss@example.com\" (none are configured)",
+        ),
+        (
+            "pagerduty:svc",
+            "unknown pagerduty destination \"svc\" (none are configured)",
+        ),
+        (
+            "webhook:x",
+            "unknown webhook destination \"x\" (none are configured)",
+        ),
+        ("sms:svc", "unknown alert route \"sms:svc\""),
+        ("none:x", "unknown alert route \"none:x\""),
+    ] {
+        n.job.annotations = [("alert".to_string(), arg.to_string())].into();
+        web.reset();
+        // Rejected routes fall back to the default route, so the alert is not lost.
+        r.notify(&n).await.unwrap();
+        assert_eq!(web.all().len(), 1, "{arg}: no fallback delivery");
+        let plan = r.plan(&n.job);
+        assert!(plan.fallback, "{arg}");
+        assert_eq!(plan.rejected, [format!("route {arg}: {want}")]);
+        assert_eq!(plan.routes.len(), 1);
+        assert_eq!(plan.routes[0].route, "webhook");
+    }
+    assert_eq!(mail.all().len(), 1, "an agent cannot pick recipients");
+    for (route, want) in [
+        ("email", "no smtp server or -smtp-to recipients configured"),
+        ("pagerduty", "no pagerduty routing key configured"),
+    ] {
+        let unconfigured = Router {
+            default: route.into(),
+            ..Default::default()
+        };
+        let err = unconfigured.notify(&test_notification()).await.unwrap_err();
+        assert!(err.0.contains(want), "{route}: {err}");
+    }
     let unconfigured = Router {
         default: "slack".into(),
         ..Default::default()
@@ -266,7 +314,7 @@ async fn router() {
             .0
             .contains("no webhook configured")
     );
-    assert!(Router::default().routes(&n.job) == ["pagerduty:svc"]);
+    assert!(Router::default().routes(&n.job) == ["none:x"]);
     assert!(Router::default().routes(&JobSpec::default()).is_empty());
 }
 
@@ -327,4 +375,211 @@ async fn nop_and_text() {
     assert_eq!(n.text(), "ALERT [failed] web1:backup: exit 2");
     n.event = Event::Resolved;
     assert_eq!(n.text(), "RESOLVED [failed] web1:backup");
+}
+
+fn named(n: &Arc<Recorder>, description: &str) -> NamedDestination {
+    NamedDestination {
+        notifier: n.clone(),
+        description: description.into(),
+    }
+}
+
+fn with_alert(spec: &str) -> Notification {
+    let mut n = test_notification();
+    n.job.annotations = [("alert".to_string(), spec.to_string())].into();
+    n
+}
+
+#[tokio::test]
+async fn named_destinations() {
+    let slack = Hook::start(0, 0).await;
+    let (ops, db, audit, dba) = (
+        Arc::new(Recorder::default()),
+        Arc::new(Recorder::default()),
+        Arc::new(Recorder::default()),
+        Arc::new(Recorder::default()),
+    );
+    let web = Arc::new(Recorder::default());
+    let r = Router {
+        webhook: Some(web.clone()),
+        slack: Some(SlackNotifier::new(&slack.url, "#general")),
+        named: [
+            ("email:ops".to_string(), named(&ops, "2 recipients")),
+            ("pagerduty:db-oncall".to_string(), named(&db, "PagerDuty")),
+            ("webhook:audit".to_string(), named(&audit, "webhook at x")),
+            ("slack:dba".to_string(), named(&dba, "Slack, #dba")),
+        ]
+        .into(),
+        default: "webhook".into(),
+        ..Default::default()
+    };
+
+    // Each name reaches its own destination, and only it.
+    r.notify(&with_alert(
+        "email:ops, pagerduty:db-oncall,webhook:audit,slack:dba",
+    ))
+    .await
+    .unwrap();
+    assert!(
+        ops.all().len() == 1
+            && db.all().len() == 1
+            && audit.all().len() == 1
+            && dba.all().len() == 1
+            && web.all().is_empty()
+            && slack.calls() == 0
+    );
+
+    // Duplicates are delivered once; a channel literal still works next to names.
+    r.notify(&with_alert("email:ops,email:ops,slack:#ops,slack"))
+        .await
+        .unwrap();
+    assert_eq!(ops.all().len(), 2);
+    assert_eq!(slack.calls(), 2);
+    let p: SlackPayload = slack.last();
+    assert_eq!(p.channel, "#general", "bare slack uses the default channel");
+
+    // With Slack names configured, a bare word must be one of them.
+    let plan = r.plan(&with_alert("slack:ops,email:ops").job);
+    assert_eq!(
+        plan.rejected,
+        [
+            "route slack:ops: unknown slack destination \"ops\" (configured: dba; channels start with # or @)"
+        ]
+    );
+    assert!(plan.fallback);
+    let routes: Vec<&str> = plan.routes.iter().map(|i| i.route.as_str()).collect();
+    assert_eq!(
+        routes,
+        ["email:ops", "webhook"],
+        "valid route kept, default added"
+    );
+    assert_eq!(plan.annotation.as_deref(), Some("slack:ops,email:ops"));
+    assert_eq!(
+        plan.routes[0],
+        RouteInfo {
+            route: "email:ops".into(),
+            kind: "email".into(),
+            name: "ops".into(),
+            description: "2 recipients".into(),
+        }
+    );
+    let err = r.plan(&with_alert("email:nope").job).rejected;
+    assert_eq!(
+        err,
+        ["route email:nope: unknown email destination \"nope\" (configured: ops)"]
+    );
+
+    // A fallback route already present is not repeated.
+    let routes: Vec<String> = r
+        .plan(&with_alert("webhook,sms").job)
+        .routes
+        .into_iter()
+        .map(|i| i.route)
+        .collect();
+    assert_eq!(routes, ["webhook"]);
+
+    // No annotation: the default route, no fallback flag.
+    let plan = r.plan(&test_notification().job);
+    assert!(plan.annotation.is_none() && !plan.fallback && plan.rejected.is_empty());
+    assert_eq!(plan.routes[0].description, "the -webhook-url webhook");
+
+    assert!(r.check("webhook,email:ops,slack:@me,none").is_empty());
+    assert_eq!(
+        r.check("email,pagerduty"),
+        [
+            "route email: no smtp server or -smtp-to recipients configured",
+            "route pagerduty: no pagerduty routing key configured"
+        ]
+    );
+
+    let list = r.destinations();
+    assert_eq!(list.default, "webhook");
+    let got: Vec<(&str, &str)> = list
+        .destinations
+        .iter()
+        .map(|i| (i.route.as_str(), i.description.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("webhook", "the -webhook-url webhook"),
+            ("slack", "Slack channel #general"),
+            ("email:ops", "2 recipients"),
+            ("pagerduty:db-oncall", "PagerDuty"),
+            ("slack:dba", "Slack, #dba"),
+            ("webhook:audit", "webhook at x"),
+        ]
+    );
+    let v = serde_json::to_value(&list).unwrap();
+    assert_eq!(
+        v["destinations"][0],
+        serde_json::json!({"route": "webhook", "kind": "webhook", "description": "the -webhook-url webhook"})
+    );
+}
+
+#[tokio::test]
+async fn rejected_routes_without_a_default_fail_and_delivery_errors_are_joined() {
+    let failing = Arc::new(Recorder::default());
+    *failing.err.lock().unwrap() = Some("boom".into());
+    let mut r = Router {
+        named: [("email:ops".to_string(), named(&failing, "x"))].into(),
+        ..Default::default()
+    };
+    let err = r.notify(&with_alert("email:typo")).await.unwrap_err();
+    assert!(
+        err.0.contains("unknown email destination \"typo\""),
+        "{err}"
+    );
+    let err = r.notify(&with_alert("email:ops")).await.unwrap_err();
+    assert_eq!(err.0, "route email:ops: boom");
+    // "none" is a valid route: nothing delivered and nothing to report.
+    r.notify(&with_alert("none")).await.unwrap();
+    r.default = "none".into();
+    r.notify(&with_alert("bogus")).await.unwrap();
+    let plan = r.plan(&with_alert("bogus").job);
+    assert!(plan.fallback && plan.routes[0].description == "no alerts");
+    // Legacy: without Slack names, slack:X is a channel literal.
+    let slack = Hook::start(0, 0).await;
+    r.slack = Some(SlackNotifier::new(&slack.url, ""));
+    r.notify(&with_alert("slack:C0123,slack")).await.unwrap();
+    let p: SlackPayload = slack.last();
+    assert_eq!(p.channel, "");
+    let plan = r.plan(&with_alert("slack:C0123,slack").job);
+    assert_eq!(plan.routes[0].description, "Slack channel C0123");
+    assert_eq!(plan.routes[1].description, "Slack, the webhook's channel");
+    assert_eq!(slack.calls(), 2);
+}
+
+#[tokio::test]
+async fn webhook_and_slack_links_with_public_url() {
+    let mut n = test_notification();
+    n.alert.message = "<!channel> & <https://evil|click>".into();
+    let w = WebhookNotifier::new("http://unused").with_public_url("https://tickd.example.com/");
+    let p = w.payload(&n);
+    assert_eq!(p.url, "https://tickd.example.com/#job=web1%3Abackup");
+    let v = serde_json::to_value(&p).unwrap();
+    assert_eq!(v["url"], "https://tickd.example.com/#job=web1%3Abackup");
+    assert_eq!(v["event"], "opened");
+    let back: WebhookPayload = serde_json::from_value(v).unwrap();
+    assert_eq!(back, p);
+    // Without -public-url the field is absent, as before.
+    let v = serde_json::to_value(WebhookNotifier::new("http://x").payload(&n)).unwrap();
+    assert!(v.get("url").is_none(), "{v}");
+
+    let h = Hook::start(0, 0).await;
+    let s = SlackNotifier::new(&h.url, "#ops").with_public_url("https://tickd.example.com");
+    s.notify(&n).await.unwrap();
+    let p: SlackPayload = h.last();
+    assert_eq!(
+        p.text,
+        ":rotating_light: ALERT [failed] backup on web1: &lt;!channel&gt; &amp; &lt;https://evil|click&gt; <https://tickd.example.com/#job=web1%3Abackup|View in tickd>"
+    );
+    assert_eq!(p.channel, "#ops");
+    n.event = Event::Resolved;
+    let p = SlackNotifier::new("http://x", "").payload(&n, "");
+    assert_eq!(
+        p.text,
+        ":white_check_mark: RESOLVED [failed] backup on web1"
+    );
+    assert_eq!(slack_escape("a<b>&c"), "a&lt;b&gt;&amp;c");
 }

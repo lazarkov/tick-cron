@@ -1050,3 +1050,245 @@ async fn go_agent_zero_times_are_unset() {
     let r = a.f.store.last_run("web1:a").unwrap().unwrap();
     assert!(r.scheduled.is_none() && r.finished.is_none(), "{r:?}");
 }
+
+#[tokio::test]
+async fn web_ui_is_served_with_strict_headers() {
+    let a = new_api(|_| {});
+    for (path, ct, needle) in [
+        ("/", "text/html; charset=utf-8", "<title>tickd</title>"),
+        ("/ui", "text/html; charset=utf-8", "/ui/app.js"),
+        ("/ui/", "text/html; charset=utf-8", "/ui/app.css"),
+        (
+            "/ui/app.js",
+            "text/javascript; charset=utf-8",
+            "'use strict';",
+        ),
+        (
+            "/ui/app.css",
+            "text/css; charset=utf-8",
+            "prefers-color-scheme: dark",
+        ),
+    ] {
+        // No token needed: the page carries no data.
+        let (code, h, body) = a.send("GET", path, "", B::None).await;
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(code, StatusCode::OK, "{path}");
+        let hv = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        assert_eq!(hv("content-type"), ct, "{path}");
+        assert_eq!(hv("content-security-policy"), crate::ui::CSP, "{path}");
+        assert_eq!(hv("x-content-type-options"), "nosniff");
+        assert_eq!(hv("x-frame-options"), "DENY");
+        assert_eq!(hv("referrer-policy"), "no-referrer");
+        assert!(body.contains(needle), "{path}: no {needle:?}");
+        let (hc, _, hb) = a.send("HEAD", path, "", B::None).await;
+        assert!(hc == StatusCode::OK && hb.is_empty(), "HEAD {path}");
+    }
+    let csp = crate::ui::CSP;
+    for d in [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "connect-src 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+    ] {
+        assert!(csp.contains(d), "CSP lacks {d}");
+    }
+    assert!(!csp.contains("unsafe"), "{csp}");
+    let (code, h, _) = a.send("POST", "/", "", B::None).await;
+    assert_eq!(code, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(h.get("allow").unwrap(), "GET, HEAD");
+    a.expect("GET", "/ui/nope.js", "", B::None, 404).await;
+}
+
+#[test]
+fn web_ui_has_no_external_urls_inline_code_or_html_sinks() {
+    use crate::ui::{APP_CSS, APP_JS, INDEX_HTML};
+    for (name, src) in [
+        ("index.html", INDEX_HTML),
+        ("app.js", APP_JS),
+        ("app.css", APP_CSS),
+    ] {
+        let lower = src.to_ascii_lowercase();
+        for bad in ["http:", "https:", "//cdn", "ws:", "wss:", "@import", "url("] {
+            assert!(!lower.contains(bad), "{name} contains {bad:?}");
+        }
+    }
+    // Every <script> is external and same-origin; no inline handlers or styles.
+    let html = INDEX_HTML.to_ascii_lowercase();
+    assert_eq!(html.matches("<script").count(), 1);
+    assert!(html.contains("<script src=\"/ui/app.js\" defer></script>"));
+    assert!(!html.contains("<style") && !html.contains(" style="));
+    for (i, _) in html.match_indices(" on") {
+        let rest = &html[i + 3..];
+        let word: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        assert!(
+            !rest[word.len()..].starts_with('='),
+            "inline handler on{word} in index.html"
+        );
+    }
+    for (attr, quote) in [("src=", '"'), ("href=", '"')] {
+        for (i, _) in html.match_indices(attr) {
+            let v = &html[i + attr.len()..];
+            assert!(v.starts_with(quote));
+            let v = &v[1..v[1..].find(quote).unwrap() + 1];
+            assert!(
+                v.starts_with('/') && !v.starts_with("//") || v.starts_with('#') || v == "data:,",
+                "non-local {attr}{v}"
+            );
+        }
+    }
+    // Data reaches the DOM only as text.
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        "setAttribute('style'",
+        "javascript:",
+    ] {
+        assert!(!APP_JS.contains(sink), "app.js uses {sink}");
+    }
+    assert!(APP_JS.contains("sessionStorage") && !APP_JS.contains("localStorage"));
+    assert!(APP_JS.contains("'Authorization': 'Bearer '"));
+    assert!(APP_JS.contains("REFRESH_MS = 30000"));
+}
+
+fn ops_router() -> Arc<Router> {
+    let rec = Arc::new(Recorder::default());
+    Arc::new(Router {
+        webhook: Some(rec.clone()),
+        named: [(
+            "email:ops".to_string(),
+            crate::NamedDestination {
+                notifier: rec,
+                description: "1 recipient: ops@example.com".into(),
+            },
+        )]
+        .into(),
+        default: "webhook".into(),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn unknown_alert_destinations_are_audited_and_fall_back() {
+    let a = new_api(|c| c.alert_router = Some(ops_router()));
+    let tok = a.host_token("web1").await;
+    let mut job = hourly(&[("alert", "email:ops,email:opz,pagerduty:db")]);
+    let ok = JobSpec {
+        id: "web1:ok".into(),
+        annotations: annotations(&[("alert", "email:ops")]),
+        ..hourly(&[])
+    };
+    let res: InventoryResult = a
+        .get(
+            "PUT",
+            "/v1/hosts/web1/jobs",
+            &tok,
+            js(&[job.clone(), ok.clone()]),
+            200,
+        )
+        .await;
+    let want = r#"job backup: alert="email:ops,email:opz,pagerduty:db": route email:opz: unknown email destination "opz" (configured: ops); route pagerduty:db: unknown pagerduty destination "db" (none are configured); alerts also go to the default route "webhook""#;
+    assert_eq!(res.added, 2);
+    assert_eq!(res.warnings, [want]);
+    let audit: Vec<AuditEntry> = a
+        .get("GET", "/v1/audit?host=web1", ADMIN, B::None, 200)
+        .await;
+    let e = audit
+        .iter()
+        .find(|e| e.action == "alert-route")
+        .expect("no alert-route audit entry");
+    assert!(e.job_id == "web1:backup" && e.message == want && e.actor == "host:web1");
+
+    // Re-pushing the same annotation does not audit again; changing it to a valid one is quiet.
+    let res: InventoryResult = a
+        .get(
+            "PUT",
+            "/v1/hosts/web1/jobs",
+            &tok,
+            js(&[job.clone(), ok.clone()]),
+            200,
+        )
+        .await;
+    assert!(res.warnings.is_empty());
+    job.annotations = annotations(&[("alert", "email:ops")]);
+    let res: InventoryResult = a
+        .get(
+            "PUT",
+            "/v1/hosts/web1/jobs",
+            &tok,
+            js(&[job.clone(), ok]),
+            200,
+        )
+        .await;
+    assert!(res.changed == 1 && res.warnings.is_empty(), "{res:?}");
+    let v: serde_json::Value = a
+        .get("PUT", "/v1/hosts/web1/jobs", &tok, js(&[job]), 200)
+        .await;
+    assert!(
+        v.get("warnings").is_none(),
+        "warnings omitted when empty: {v}"
+    );
+
+    // Without a router (library users), annotations are not checked.
+    let b = new_api(|_| {});
+    let tok = b.host_token("web1").await;
+    let res: InventoryResult = b
+        .get(
+            "PUT",
+            "/v1/hosts/web1/jobs",
+            &tok,
+            js(&[hourly(&[("alert", "email:nope")])]),
+            200,
+        )
+        .await;
+    assert!(res.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn destinations_and_job_routes_endpoints() {
+    let a = new_api(|c| c.alert_router = Some(ops_router()));
+    let tok = a.host_token("web1").await;
+    a.expect("GET", "/v1/destinations", &tok, B::None, 403)
+        .await;
+    a.expect("GET", "/v1/jobs/web1:backup/routes", &tok, B::None, 403)
+        .await;
+    let list: crate::DestinationList = a.get("GET", "/v1/destinations", ADMIN, B::None, 200).await;
+    let routes: Vec<&str> = list.destinations.iter().map(|d| d.route.as_str()).collect();
+    assert_eq!(
+        (list.default.as_str(), routes),
+        ("webhook", vec!["webhook", "email:ops"])
+    );
+
+    let e: ErrorBody = a
+        .get("GET", "/v1/jobs/nope/routes", ADMIN, B::None, 404)
+        .await;
+    assert_eq!(e.error, "unknown job \"nope\"");
+    a.get::<InventoryResult>(
+        "PUT",
+        "/v1/hosts/web1/jobs",
+        &tok,
+        js(&[hourly(&[("alert", "email:typo")])]),
+        200,
+    )
+    .await;
+    let plan: crate::RoutePlan = a
+        .get("GET", "/v1/jobs/web1%3Abackup/routes", ADMIN, B::None, 200)
+        .await;
+    assert!(plan.fallback && plan.annotation.as_deref() == Some("email:typo"));
+    assert_eq!(plan.routes[0].route, "webhook");
+    assert_eq!(plan.rejected.len(), 1);
+
+    // No router: an empty list.
+    let b = new_api(|_| {});
+    let list: crate::DestinationList = b.get("GET", "/v1/destinations", ADMIN, B::None, 200).await;
+    assert_eq!(list, crate::DestinationList::default());
+}

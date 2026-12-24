@@ -241,6 +241,14 @@ fn test_default_path() {
         default_path_with(&env(&[(ENV_PATH, "/x/j.db")])),
         PathBuf::from("/x/j.db")
     );
+    if nix::unistd::geteuid().is_root() {
+        // Root's state never follows $HOME (see state_dir_for).
+        assert_eq!(
+            default_path_with(&env(&[("HOME", "/home/u")])),
+            PathBuf::from(ROOT_STATE_DIR).join("journal.db")
+        );
+        return;
+    }
     assert_eq!(
         default_path_with(&env(&[
             (ENV_PATH, ""),
@@ -395,9 +403,12 @@ fn test_open_rejects_bad_paths() {
 #[test]
 fn test_state_dir() {
     let xdg = |k: &str| (k == "XDG_STATE_HOME").then(|| "/xdg".to_string());
-    assert_eq!(state_dir_with(&xdg), PathBuf::from("/xdg/tick"));
+    assert_eq!(state_dir_for(&xdg, false), PathBuf::from("/xdg/tick"));
     let none = |k: &str| (k == "HOME").then(String::new);
-    assert_eq!(state_dir_with(&none), std::env::temp_dir().join("tick"));
+    assert_eq!(
+        state_dir_for(&none, false),
+        std::env::temp_dir().join("tick")
+    );
 }
 
 #[test]
@@ -516,4 +527,50 @@ fn writer_reports_store_errors_and_writes_on_drop() {
 #[test]
 fn insert_statement_matches_the_columns() {
     assert!(INSERT_RUN.contains(&format!("({RUN_COLUMNS})")));
+}
+
+#[test]
+fn root_state_lives_in_var_lib_and_private_dirs_are_checked() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let env = |k: &str| (k == "HOME").then(|| "/home/alice".to_string());
+    assert_eq!(state_dir_for(&env, true), PathBuf::from(ROOT_STATE_DIR));
+    assert_eq!(
+        state_dir_for(&env, false),
+        PathBuf::from("/home/alice/.local/state/tick")
+    );
+
+    let d = tempfile::tempdir().unwrap();
+    let me = std::fs::metadata(d.path()).unwrap().uid();
+    let ok = d.path().join("ok");
+    std::fs::create_dir(&ok).unwrap();
+    std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(check_dir_owned_by(&ok, me), Ok(()));
+    assert_eq!(check_dir_owned_by(&ok.join("not-yet"), me), Ok(()));
+    let open = d.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        check_dir_owned_by(&open, me)
+            .unwrap_err()
+            .contains("writable")
+    );
+    let link = d.path().join("link");
+    std::os::unix::fs::symlink(&ok, &link).unwrap();
+    assert!(
+        check_dir_owned_by(&link, me)
+            .unwrap_err()
+            .contains("symlink")
+    );
+    if me != 0 {
+        assert!(
+            check_dir_owned_by(&ok, me + 1)
+                .unwrap_err()
+                .contains("owned by")
+        );
+    }
+
+    // A new journal is private.
+    let j = ok.join("j.db");
+    drop(Sqlite::open(&j).unwrap());
+    assert_eq!(std::fs::metadata(&j).unwrap().mode() & 0o777, 0o600);
 }

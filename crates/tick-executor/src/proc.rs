@@ -1,7 +1,9 @@
 //! Process plumbing: process groups, group signals, user switching and exit statuses.
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+#[cfg(target_vendor = "apple")]
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 
 /// Formats an I/O error the way Go prints syscall errors ("no such file or directory").
@@ -12,9 +14,11 @@ pub fn io_error(e: &std::io::Error) -> String {
     }
 }
 
-/// Puts the child in its own process group, so the whole job can be signaled at once.
+/// Puts the child in its own session (and so its own process group, pgid = pid), so the whole
+/// job can be signaled at once and it has no controlling terminal: a job must not reach the
+/// terminal `tick run` was started from (cron calls setsid() for the same reason).
 pub fn set_process_group(cmd: &mut Command) {
-    cmd.process_group(0);
+    crate::privdrop::new_session(cmd);
 }
 
 /// Signals the job's whole process group (`pid` is the group leader), so grandchildren die
@@ -94,10 +98,25 @@ fn group_ids(u: &nix::unistd::User) -> Vec<u32> {
 /// used, which clears supplementary groups.
 pub fn apply_credential(cmd: &mut Command, cred: &Credential) {
     #[cfg(not(target_vendor = "apple"))]
-    crate::privdrop::drop_privileges(cmd, cred);
+    crate::privdrop::drop_privileges(cmd, cred, None);
     #[cfg(target_vendor = "apple")]
     {
         cmd.gid(cred.gid).uid(cred.uid);
+    }
+}
+
+/// [`apply_credential`], then enters `dir` as that user (an empty `dir` changes nothing).
+/// std changes directory before running `pre_exec` closures, so on Linux the directory change
+/// moves into the closure, after `setuid`; std's own uid switch (macOS) already precedes it.
+pub fn apply_credential_in(cmd: &mut Command, cred: &Credential, dir: &std::path::Path) {
+    #[cfg(not(target_vendor = "apple"))]
+    crate::privdrop::drop_privileges(cmd, cred, Some(dir));
+    #[cfg(target_vendor = "apple")]
+    {
+        cmd.gid(cred.gid).uid(cred.uid);
+        if !dir.as_os_str().is_empty() {
+            cmd.current_dir(dir);
+        }
     }
 }
 
@@ -165,4 +184,12 @@ pub fn signal_name(sig: i32) -> String {
 /// A wait status for tests and callers that synthesize results.
 pub fn exit_status_from_raw(raw: i32) -> ExitStatus {
     ExitStatus::from_raw(raw)
+}
+
+/// Makes the open descriptor `fd` the child's descriptor `target` across exec, without making
+/// it inheritable in this process (no other child sees it). `fd` must stay open until spawn
+/// returns.
+pub fn pass_fd(cmd: &mut Command, fd: std::os::fd::BorrowedFd<'_>, target: i32) {
+    use std::os::fd::AsRawFd;
+    crate::privdrop::pass_fd(cmd, fd.as_raw_fd(), target);
 }

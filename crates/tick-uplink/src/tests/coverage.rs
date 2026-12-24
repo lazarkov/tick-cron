@@ -242,6 +242,9 @@ async fn fresh_batch_spool_write_fails() {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(c.spool_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(c.spool_dir().join("probe"), b"").is_ok() {
+            return; // root: permissions do not stop it
+        }
         let err = c.flush().await.unwrap_err();
         fs::set_permissions(c.spool_dir(), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(err, Error::Spool(_)), "err = {err}");
@@ -407,4 +410,79 @@ fn blocking_client() {
     assert!(BlockingClient::new(Config::default()).is_err());
     drop(b);
     drop(rt);
+}
+
+/// What another account may have left in the spool directory (a helper that ran as it) is
+/// never followed, blocked on or read without bound by a helper that now runs as root: a
+/// symlinked or hard-linked inventory, a FIFO, a huge file. Each is dropped and the drain goes
+/// on.
+#[cfg(unix)]
+#[tokio::test]
+async fn planted_spool_files_are_not_read() {
+    let inv = serde_json::to_string(&[JobSpec {
+        id: "secret".into(),
+        ..Default::default()
+    }])
+    .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("root-only.json");
+    fs::write(&target, &inv).unwrap();
+    type Plant = fn(&Path, &Path);
+    let plants: &[(&str, Plant)] = &[
+        ("symlink", |t, p| std::os::unix::fs::symlink(t, p).unwrap()),
+        ("hard link", |t, p| fs::hard_link(t, p).unwrap()),
+        ("fifo", |_, p| {
+            let st = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }),
+        ("huge", |_, p| {
+            let f = fs::File::create(p).unwrap();
+            f.set_len(MAX_SPOOL_FILE + 1).unwrap();
+        }),
+    ];
+    for (name, plant) in plants {
+        let logs = Logs::default();
+        let _g = logs.install();
+        let f = Fake::start().await;
+        let c = new_client(&f.url, |_| {});
+        let path = c.spool_dir().join(INVENTORY_FILE);
+        plant(&target, &path);
+        let runs = c.spool_dir().join(format!("{RUNS_PREFIX}1{RUNS_SUFFIX}"));
+        plant(&target, &runs);
+        let res = tokio::time::timeout(Duration::from_secs(10), c.flush())
+            .await
+            .unwrap_or_else(|_| panic!("{name}: flush blocked"));
+        assert!(res.is_ok(), "{name}: flush = {res:?}");
+        assert!(
+            f.st.lock().unwrap().invs.is_empty(),
+            "{name}: the planted inventory was sent"
+        );
+        assert!(
+            f.st.lock().unwrap().runs.is_empty(),
+            "{name}: planted runs were sent"
+        );
+        assert!(
+            fs::symlink_metadata(&path).is_err(),
+            "{name}: inventory kept"
+        );
+        assert!(
+            logs.text().contains("unusable spooled inventory"),
+            "{name}: {}",
+            logs.text()
+        );
+        assert_eq!(c.pending().unwrap(), 0, "{name}");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            inv,
+            "{name}: target changed"
+        );
+    }
+    // An ordinary file still reads.
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("ok");
+    fs::write(&p, b"x").unwrap();
+    assert_eq!(read_spool_file(&p).unwrap(), b"x");
 }

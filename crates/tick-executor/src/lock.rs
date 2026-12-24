@@ -53,6 +53,12 @@ pub fn acquire_lock(path: &Path) -> Result<LockGuard, LockError> {
             .mode(0o700)
             .create(dir)
             .map_err(|e| LockError::Io(crate::proc::io_error(&e)))?;
+        // Root takes locks for every user's jobs: refuse a lock directory another user
+        // could have planted or can write to (they could hold the locks or swap in symlinks).
+        if crate::is_root() {
+            tick_api::fsutil::check_dir_owned_by(dir, 0)
+                .map_err(|e| LockError::Io(format!("unsafe lock directory: {e}")))?;
+        }
     }
     let f = OpenOptions::new()
         .read(true)
@@ -60,6 +66,8 @@ pub fn acquire_lock(path: &Path) -> Result<LockGuard, LockError> {
         .create(true)
         .truncate(false)
         .mode(0o600)
+        // Never follow a symlink: as root that would create or open any file on the system.
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(path)
         .map_err(|e| {
             LockError::Io(format!(

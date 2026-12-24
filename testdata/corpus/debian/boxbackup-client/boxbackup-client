@@ -1,0 +1,2 @@
+# Launch the boxbackup client/server synchronization when in snapshot mode
+#0 0 * * * root /usr/sbin/bbackupctl -q sync

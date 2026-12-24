@@ -1,0 +1,78 @@
+#!/bin/sh
+# postinst for tick. Never touches cron: replace mode is the admin's explicit choice.
+set -e
+
+# Substituted by scripts/build-deb.sh: "yes" when the packaged binary implements crontab(1)
+# (argv[0] tick-crontab) and may therefore be installed setgid crontab.
+CRONTAB_SETGID=@CRONTAB_SETGID@
+
+case "$1" in
+configure)
+	# Debian's crontab group: owns the spool, lets crontab(1) write there without root.
+	if ! getent group crontab >/dev/null; then
+		groupadd --system crontab
+	fi
+
+	# The Debian user-crontab spool, if cron never created it: /var/spool/cron/crontabs is
+	# 1730 root:crontab (group may create files, nobody but root may list or read them).
+	if [ ! -d /var/spool/cron/crontabs ]; then
+		install -d -m 0755 -o root -g root /var/spool/cron
+		install -d -m 1730 -o root -g crontab /var/spool/cron/crontabs
+	fi
+
+	# The unprivileged user tick (as root) runs the tick-uplink helper as: no login shell, no
+	# home directory. Kept on remove and purge, like other system users (its uid may own files).
+	if ! getent passwd tick-uplink >/dev/null; then
+		if getent group tick-uplink >/dev/null; then grp="--gid tick-uplink"; else grp=--user-group; fi
+		# shellcheck disable=SC2086
+		useradd --system $grp --no-create-home --home-dir /nonexistent \
+			--shell /usr/sbin/nologin --comment "Tick uplink helper" tick-uplink
+	fi
+
+	# Journal, locks and spool of tick.service and tick-shadow.service.
+	install -d -m 0700 -o root -g root /var/lib/tick
+
+	# PAM (builds with the pam feature ship /usr/share/tick/pam.d/cron, Debian cron's stack):
+	# without the cron package there is no /etc/pam.d/cron, and jobs would get PAM's "other"
+	# stack (no pam_loginuid, no pam_limits). Install the copy only if the file is missing and
+	# tick never installed it before (an admin who deleted it keeps it deleted). Not a
+	# conffile: cron's package owns that path, and takes the identical file over on install.
+	# The marker holds its checksum, so purge removes it only when nobody changed or took it.
+	if [ -f /usr/share/tick/pam.d/cron ] && [ ! -e /etc/pam.d/cron ] && [ ! -e /usr/lib/pam.d/cron ] &&
+		[ ! -e /var/lib/tick/pam.d-cron.sha256 ]; then
+		install -m 0644 -o root -g root /usr/share/tick/pam.d/cron /etc/pam.d/cron
+		sha256sum /etc/pam.d/cron | cut -d' ' -f1 >/var/lib/tick/pam.d-cron.sha256
+	fi
+
+	# tick-crontab: setgid crontab like /usr/bin/crontab, unless the admin set an override
+	# (dpkg-statoverride --list /usr/bin/tick-crontab).
+	if ! dpkg-statoverride --list /usr/bin/tick-crontab >/dev/null 2>&1; then
+		chown root:crontab /usr/bin/tick-crontab
+		if [ "$CRONTAB_SETGID" = yes ]; then
+			chmod 2755 /usr/bin/tick-crontab
+		else
+			chmod 0755 /usr/bin/tick-crontab
+		fi
+	fi
+
+	# Record the units with deb-systemd-helper without enabling them (update-state), so a
+	# later purge can clean up whatever the admin enabled.
+	for unit in tick.service tick-shadow.timer; do
+		deb-systemd-helper update-state "$unit" >/dev/null || true
+	done
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		# On upgrade, restart what is running; start nothing new.
+		if [ -n "$2" ]; then
+			deb-systemd-invoke try-restart tick.service tick-shadow.timer >/dev/null || true
+		fi
+	fi
+	;;
+abort-upgrade | abort-remove | abort-deconfigure) ;;
+*)
+	echo "postinst called with unknown argument '$1'" >&2
+	exit 1
+	;;
+esac
+
+exit 0

@@ -1,0 +1,4 @@
+# This script starts TUA with the appropriate arguments.
+# This cron job must run *after* uudemon.day has rotated the logs.
+#
+26 0	* * *	uucp	test -x /usr/lib/uucp/tua_run && /usr/lib/uucp/tua_run

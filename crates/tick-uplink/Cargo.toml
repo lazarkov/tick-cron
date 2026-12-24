@@ -17,10 +17,15 @@ tokio-util = { workspace = true }
 reqwest = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
+# The helper binary's log output (stderr, shared with the agent's).
+tracing-subscriber = { workspace = true }
+
+# O_NOFOLLOW for reading spool files.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tick-controlplane.workspace = true
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-tracing-subscriber = { workspace = true }

@@ -5,7 +5,14 @@ use std::path::Path;
 use std::time::Duration;
 use tick_api::annotations as ann;
 use tick_assert::go;
-use tick_executor::Spec;
+use tick_executor::{MailWhen, Spec};
+
+/// The annotation choosing when a job's output is mailed (`mail=output|failure|never`, see
+/// [`MailWhen`]). Agent-side, like `name` or `retries`.
+/// Wait before the first retry when `backoff=` is not given (doubles each retry).
+pub const DEFAULT_BACKOFF: Duration = Duration::from_secs(10);
+
+pub const MAIL: &str = tick_api::annotations::MAIL;
 
 /// The agent-side settings from a job's `# tick:` annotations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +26,8 @@ pub struct Options {
     /// Default false.
     pub catch_up: bool,
     pub expect: BTreeMap<String, String>,
+    /// Default [`MailWhen::Output`]: mail any output, as cron does.
+    pub mail: MailWhen,
 }
 
 impl Default for Options {
@@ -26,11 +35,13 @@ impl Default for Options {
         Options {
             name: String::new(),
             retries: 0,
-            backoff: Duration::ZERO,
+            // Same default as `tick exec --backoff`: a retry that comes at once rarely helps.
+            backoff: DEFAULT_BACKOFF,
             timeout: Duration::ZERO,
             lock: true,
             catch_up: false,
             expect: BTreeMap::new(),
+            mail: MailWhen::Output,
         }
     }
 }
@@ -68,6 +79,12 @@ pub fn parse_options(annotations: &BTreeMap<String, String>) -> (Options, Vec<St
                 Some(b) if k == ann::LOCK => o.lock = b,
                 Some(b) => o.catch_up = b,
             },
+            MAIL => match MailWhen::parse(v) {
+                Some(m) => o.mail = m,
+                None => warns.push(format!(
+                    "{MAIL}={q}: want output, failure or never; using output"
+                )),
+            },
             k if k.starts_with(tick_assert::PREFIX) => {} // collected below
             k if ann::CONTROL_PLANE.contains(&k) => {}
             k => warns.push(format!("unknown annotation {} ignored", go::quote(k))),
@@ -86,6 +103,7 @@ impl Options {
         s.timeout = self.timeout;
         s.lock = self.lock;
         s.expect = self.expect.clone();
+        s.mail = self.mail;
         s
     }
 }
@@ -189,16 +207,30 @@ where
     })
 }
 
+/// Writes `data` to `path` through a fresh 0600 temp file renamed over it: rename replaces a
+/// symlink rather than writing through it, so a planted link cannot redirect root's write.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(data)
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Reads the kernel's per-boot random ID.
@@ -211,4 +243,77 @@ pub fn linux_boot_id_from(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path)
         .map(|s| s.trim().to_string())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod mail_option_tests {
+    use super::*;
+
+    fn ann(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn mail_defaults_to_output() {
+        let (o, w) = parse_options(&BTreeMap::new());
+        assert_eq!(o.mail, MailWhen::Output);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(o.apply(Spec::default()).mail, MailWhen::Output);
+    }
+
+    #[test]
+    fn mail_values_parse_and_apply() {
+        for (v, want) in [
+            ("output", MailWhen::Output),
+            ("failure", MailWhen::Failure),
+            (" never ", MailWhen::Never),
+        ] {
+            let (o, w) = parse_options(&ann(&[(MAIL, v)]));
+            assert!(o.mail == want && w.is_empty(), "{v}: {o:?} {w:?}");
+            assert_eq!(o.apply(Spec::default()).mail, want);
+        }
+    }
+
+    #[test]
+    fn bad_mail_value_warns_and_keeps_cron_behaviour() {
+        let (o, w) = parse_options(&ann(&[(MAIL, "sometimes")]));
+        assert_eq!(o.mail, MailWhen::Output);
+        assert!(
+            w.len() == 1 && w[0].contains("mail=\"sometimes\"") && w[0].contains("failure"),
+            "{w:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reboot_state_tests {
+    use super::*;
+
+    #[test]
+    fn the_boot_id_replaces_a_planted_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let state = d.path().join("reboot.id");
+        std::os::unix::fs::symlink(&victim, &state).unwrap();
+        let f = reboot_once(&state, || Ok("boot-1".into()));
+        assert!(f());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "boot-1\n");
+        assert!(
+            !std::fs::symlink_metadata(&state)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!f());
+        assert_eq!(
+            std::fs::read_dir(d.path()).unwrap().count(),
+            2,
+            "temp file left behind"
+        );
+    }
 }

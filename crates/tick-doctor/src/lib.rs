@@ -111,6 +111,9 @@ pub struct Options {
     pub timeout: Duration,
     /// Default `Local { kill_grace: 1s }`.
     pub exec: Option<Arc<dyn Executor>>,
+    /// The account both runs execute as (empty: the caller). Set to the job's owner when root
+    /// diagnoses another user's job, so a user's command never runs as root.
+    pub user: String,
 }
 
 /// The result of a diagnosis.
@@ -396,6 +399,7 @@ impl Report {
                 },
                 dir: e.dir.clone(),
                 timeout,
+                user: o.user.as_str().into(),
                 ..Spec::default()
             };
             ex.run(ctx, &spec, jiff::Timestamp::now())
@@ -747,11 +751,41 @@ pub fn login_shell_env(ctx: &Context, shell: &str) -> Result<BTreeMap<String, St
     login_shell_env_with(ctx, shell, &[])
 }
 
+/// [`login_shell_env`] of another account: the shell runs as `user` (root only), from a clean
+/// environment holding just that account's HOME, USER, LOGNAME, SHELL and a default PATH, so
+/// nothing of the caller's environment (or privileges) reaches it.
+pub fn login_shell_env_as(
+    ctx: &Context,
+    acct: &tick_executor::Account,
+    shell: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let cred = tick_executor::proc::credential_for(&acct.name)?
+        .ok_or_else(|| format!("doctor: {} is the current user", acct.name))?;
+    let shell = if shell.is_empty() { "/bin/sh" } else { shell };
+    let vars = [
+        ("HOME", acct.home.as_str()),
+        ("USER", acct.name.as_str()),
+        ("LOGNAME", acct.name.as_str()),
+        ("SHELL", shell),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    ];
+    login_shell_env_inner(ctx, shell, &vars, Some(&cred))
+}
+
 /// Like [`login_shell_env`], with extra variables set on the shell's environment.
 pub fn login_shell_env_with(
     ctx: &Context,
     shell: &str,
     overrides: &[(&str, &str)],
+) -> Result<BTreeMap<String, String>, String> {
+    login_shell_env_inner(ctx, shell, overrides, None)
+}
+
+fn login_shell_env_inner(
+    ctx: &Context,
+    shell: &str,
+    overrides: &[(&str, &str)],
+    cred: Option<&tick_executor::proc::Credential>,
 ) -> Result<BTreeMap<String, String>, String> {
     let shell = if shell.is_empty() {
         let s = std::env::var("SHELL").unwrap_or_default();
@@ -769,6 +803,10 @@ pub fn login_shell_env_with(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(c) = cred {
+        cmd.env_clear();
+        tick_executor::proc::apply_credential(&mut cmd, c);
+    }
     for (k, v) in overrides {
         cmd.env(k, v);
     }

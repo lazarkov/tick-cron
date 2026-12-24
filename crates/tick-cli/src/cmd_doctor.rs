@@ -60,6 +60,21 @@ pub fn cmd_doctor(app: &App, args: &[String]) -> i32 {
         );
         match l.jobs.iter().rev().find(|j| j.id == name) {
             Some(found) => {
+                // Another user's job: as root, run it as that user (never as root), and only
+                // when asked for by --job, so a bare word cannot pick up someone's job by name.
+                let other = !found.owner.is_empty() && found.owner != acct.name;
+                if other && tick_executor::is_root() {
+                    if job.is_empty() {
+                        return app.errorf(&format!(
+                            "{} is a job of {}: use --job {} to diagnose another user's job (it runs as {})",
+                            tick_assert::go::quote(&name),
+                            found.owner,
+                            name,
+                            found.owner
+                        ));
+                    }
+                    opts.user = found.owner.clone();
+                }
                 opts.command = found.entry.command.clone();
                 opts.stdin = found.entry.stdin.clone();
                 opts.raw = false;
@@ -100,7 +115,27 @@ pub fn cmd_doctor(app: &App, args: &[String]) -> i32 {
         vars: cron_vars,
     };
     let mut shell_vars = process_env();
-    if !fs.get_bool("current-env") {
+    if !opts.user.is_empty() {
+        // The owner's login shell, run as the owner: root's own environment is beside the point.
+        let login = nix::unistd::User::from_name(&opts.user)
+            .ok()
+            .flatten()
+            .map(|u| u.shell.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match tick_doctor::login_shell_env_as(&Context::new(), &acct, &login) {
+            Ok(env) => shell_vars = env,
+            Err(e) => {
+                app.err(&format!(
+                    "tick: {e}; comparing against {}'s basic environment\n",
+                    acct.name
+                ));
+                shell_vars = [("HOME", acct.home.as_str()), ("USER", acct.name.as_str())]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+            }
+        }
+    } else if !fs.get_bool("current-env") {
         match tick_doctor::login_shell_env(
             &Context::new(),
             &app.getenv("SHELL").unwrap_or_default(),
@@ -111,9 +146,13 @@ pub fn cmd_doctor(app: &App, args: &[String]) -> i32 {
             )),
         }
     }
-    let cwd = std::env::current_dir()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let cwd = if opts.user.is_empty() {
+        std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        acct.home.clone()
+    };
     opts.shell = tick_doctor::Env {
         name: "shell".into(),
         shell: shell_vars.get("SHELL").cloned().unwrap_or_default(),

@@ -48,7 +48,7 @@ pub struct Missed {
 /// The planner's view of a job.
 #[derive(Clone)]
 pub struct PlanJob {
-    pub id: String,
+    pub id: Arc<str>,
     /// `None`: never fires periodically (e.g. @reboot only).
     pub schedule: Option<Arc<dyn Schedule>>,
     pub catch_up: bool,
@@ -79,6 +79,23 @@ pub struct Planner {
 
 fn nanos(d: Duration) -> i64 {
     i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+}
+
+/// The latest fire time at or before `now`, given a fire time `fire <= now`: a binary search
+/// on "is there a fire time in (x, now]", which needs only `next` (about 64 calls).
+fn latest_fire(s: &dyn Schedule, fire: Timestamp, now: Timestamp) -> Timestamp {
+    let fires_after = |x: Timestamp| s.next(x).is_some_and(|t| t <= now);
+    // Invariant: fires_after(lo) and !fires_after(hi).
+    let (mut lo, mut hi) = (go::add_nanos(fire, -1), now);
+    while go::nanos_between(lo, hi) > 1 {
+        let mid = go::add_nanos(lo, go::nanos_between(lo, hi) / 2);
+        if fires_after(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    s.next(lo).filter(|t| *t <= now).unwrap_or(fire)
 }
 
 impl Planner {
@@ -187,6 +204,9 @@ impl Planner {
                 n += 1;
                 if n > MAX_COUNT {
                     m.truncated = true;
+                    // The rest are not counted, but the record and a catch-up run must still
+                    // name the latest missed time (and a restart must resume after it).
+                    m.last = latest_fire(&*s, fire, now);
                     f = s.next(now);
                     break;
                 }
@@ -220,21 +240,21 @@ impl Planner {
             for t in &on_time {
                 due.push(Due {
                     index,
-                    job_id: j.job.id.clone(),
+                    job_id: j.job.id.to_string(),
                     scheduled: *t,
                     catch_up: false,
                 });
                 j.last_fired = Some(*t);
             }
             if m.count > 0 {
-                m.job_id = j.job.id.clone();
+                m.job_id = j.job.id.to_string();
                 if !on_time.is_empty() {
                     m.caught_up = true; // the on-time run already covers the misses
                 } else if j.job.catch_up {
                     m.caught_up = true;
                     due.push(Due {
                         index,
-                        job_id: j.job.id.clone(),
+                        job_id: j.job.id.to_string(),
                         scheduled: m.last,
                         catch_up: true,
                     });
@@ -262,7 +282,7 @@ impl Planner {
     pub fn next_fire(&self, id: &str) -> Option<Timestamp> {
         self.jobs
             .iter()
-            .find(|j| j.job.id == id)
+            .find(|j| &*j.job.id == id)
             .and_then(|j| j.next)
     }
 
@@ -270,7 +290,7 @@ impl Planner {
     pub fn last_fired_all(&self) -> HashMap<&str, Timestamp> {
         self.jobs
             .iter()
-            .filter_map(|j| j.last_fired.map(|t| (j.job.id.as_str(), t)))
+            .filter_map(|j| j.last_fired.map(|t| (&*j.job.id, t)))
             .collect()
     }
 
@@ -278,7 +298,7 @@ impl Planner {
     pub fn last_fired(&self, id: &str) -> Option<Timestamp> {
         self.jobs
             .iter()
-            .find(|j| j.job.id == id)
+            .find(|j| &*j.job.id == id)
             .and_then(|j| j.last_fired)
     }
 }

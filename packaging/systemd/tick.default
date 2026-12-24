@@ -1,0 +1,34 @@
+# /etc/default/tick: environment for tick.service and tick-shadow.service.
+# Read by systemd (KEY=value lines, no shell syntax). Restart tick after editing:
+#   systemctl restart tick
+
+# Run journal (default /var/lib/tick/journal.db). Lock files go to locks/ and undelivered
+# reports to a spool next to it. Point `tick logs` / `tick status` at the same file:
+#   tick logs --journal /var/lib/tick/journal.db    (or export TICK_JOURNAL=...)
+#TICK_JOURNAL=/var/lib/tick/journal.db
+
+# Report runs to a tickd control plane. Without TICK_SERVER tick works locally only.
+# The token file holds the per-host token minted by tickd (POST /v1/hosts/<host>/token);
+# keep it root-owned, mode 0600.
+#TICK_SERVER=https://tick.example.com
+#TICK_TOKEN_FILE=/etc/tick/token
+# Host name reported to tickd (default: the hostname).
+#TICK_HOST=
+# Spool for reports tickd has not acknowledged yet (default: next to the journal).
+#TICK_SPOOL=
+# tick-uplink is found next to tick (/usr/bin/tick-uplink, a link) or, as root, at
+# /usr/lib/tick/tick-uplink; override only for a custom build (an absolute path as root).
+#TICK_UPLINK_BIN=
+
+# Extra arguments for `tick run`, e.g. journal retention or the reload poll interval:
+#   TICK_ARGS=--keep 720h --keep-runs 500 --reload 30s
+# With --crontab/--system tick runs only the files named, not the system's crontabs.
+TICK_ARGS=
+
+# Journal of tick-shadow.service (default /var/lib/tick/shadow.db). Kept apart from
+# TICK_JOURNAL on purpose: cron's runs seen by shadow must not look like tick's own history.
+#TICK_SHADOW_JOURNAL=/var/lib/tick/shadow.db
+
+# Extra arguments for `tick shadow` in tick-shadow.service, e.g. --push (needs TICK_SERVER)
+# or --log /var/log/cron.log.
+TICK_SHADOW_ARGS=

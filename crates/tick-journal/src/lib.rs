@@ -136,8 +136,21 @@ pub fn state_dir() -> PathBuf {
     state_dir_with(&real_getenv)
 }
 
+/// Where root keeps its state: never under a directory another user could control.
+pub const ROOT_STATE_DIR: &str = "/var/lib/tick";
+
 /// [`state_dir`] with an injectable environment lookup. Without a home, `$TMPDIR/tick`.
+/// As root it is always [`ROOT_STATE_DIR`]: `$HOME` may be unset (then `$TMPDIR`, a directory
+/// anyone can write to) or still name the invoking user's home under sudo.
 pub fn state_dir_with(getenv: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    state_dir_for(getenv, nix::unistd::geteuid().is_root())
+}
+
+/// [`state_dir_with`] for a given privilege (tests).
+pub fn state_dir_for(getenv: &dyn Fn(&str) -> Option<String>, root: bool) -> PathBuf {
+    if root {
+        return PathBuf::from(ROOT_STATE_DIR);
+    }
     if let Some(x) = getenv("XDG_STATE_HOME").filter(|x| !x.is_empty()) {
         return PathBuf::from(x).join("tick");
     }
@@ -315,8 +328,24 @@ fn parse_status(s: &str) -> Result<RunStatus, Error> {
         .map_err(|_| msg(format!("journal: unknown status {s:?}")))
 }
 
+/// As root, refuses a state directory that someone else could have planted or can change:
+/// every existing component of `dir` must be owned by root and not writable by group or others
+/// (a sticky directory such as /tmp is fine as an ancestor, not as the directory itself).
+/// Otherwise a user could point root's writes elsewhere with a symlink or read the journal.
+pub fn check_private_dir(dir: &Path) -> Result<(), String> {
+    if !nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    check_dir_owned_by(dir, 0)
+}
+
+/// [`check_private_dir`]'s rule for an owner `uid` (tests use their own uid).
+pub use tick_api::fsutil::check_dir_owned_by;
+
 impl Sqlite {
-    /// Opens (creating if needed) the journal at `path` and migrates it.
+    /// Opens (creating if needed) the journal at `path` and migrates it. A new journal file is
+    /// created 0600 (SQLite gives its -wal and -shm files the same mode): it holds every job's
+    /// output. As root the directory must pass [`check_private_dir`].
     pub fn open(path: &Path) -> Result<Sqlite, Error> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::DirBuilder::new()
@@ -324,6 +353,24 @@ impl Sqlite {
                 .mode(0o700)
                 .create(dir)
                 .map_err(|e| msg(format!("journal: mkdir {}: {e}", dir.display())))?;
+            check_private_dir(dir).map_err(|e| msg(format!("journal: unsafe directory: {e}")))?;
+        }
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                // As root, never write through a symlink someone planted.
+                .custom_flags(if nix::unistd::geteuid().is_root() {
+                    nix::fcntl::OFlag::O_NOFOLLOW.bits()
+                } else {
+                    0
+                })
+                .open(path)
+                .map_err(|e| msg(format!("journal: open {}: {e}", path.display())))?;
+            drop(f);
         }
         if path.to_string_lossy().contains('?') {
             return Err(msg(format!(

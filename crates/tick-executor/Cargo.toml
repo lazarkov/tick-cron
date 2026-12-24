@@ -13,7 +13,21 @@ jiff.workspace = true
 sha1.workspace = true
 crossbeam-channel.workspace = true
 getrandom = "0.3"
-nix = { version = "0.30", features = ["fs", "hostname", "poll", "process", "signal", "user"] }
+nix = { version = "0.30", features = ["fs", "hostname", "poll", "process", "resource", "signal", "user"] }
+
+# kqueue (`EVFILT_PROC`): the supervisor sees a job's exit without reaping it (supervise.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.30", features = ["event"] }
+
+# PAM is Linux-PAM only: elsewhere the `pam` feature changes nothing.
+[target.'cfg(target_os = "linux")'.dependencies]
+tick-pam = { workspace = true, optional = true }
+
+[features]
+# Runs jobs that switch users through the system's PAM stack (service "cron", as cron does):
+# account, credentials, session (limits, loginuid, env). Linux only; links libpam, so building
+# needs libpam0g-dev / pam-devel. Off by default.
+pam = ["dep:tick-pam", "tick-pam/link"]
 
 [dev-dependencies]
 tempfile.workspace = true

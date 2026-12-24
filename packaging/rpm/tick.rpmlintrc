@@ -1,0 +1,13 @@
+# rpmlint filters for tick.spec and tickd.spec (scripts/build-rpm.sh passes it with -f; rpmlint 1.x syntax).
+# Deliberate: /etc/default/tickd holds TICKD_ADMIN_TOKEN.
+addFilter(r"non-readable /etc/default/tickd 600")
+# SPDX license identifiers (Fedora's current rule); el9's rpmlint still expects "ASL 2.0".
+addFilter(r"invalid-license Apache-2.0")
+# No public project URL yet.
+addFilter(r"no-url-tag")
+# %post creates /var/spool/cron and /etc/cron.d with install -d, only when missing.
+addFilter(r"dangerous-command-in-%post install")
+# cron vocabulary.
+addFilter(r"spelling-error .* (Crontab|crontabs?|cron|cron's|crond|uplink|webhook) ")
+# %postun removes /etc/pam.d/crond only if %post installed it and it is unchanged (rm -f).
+addFilter(r"dangerous-command-in-%postun rm")

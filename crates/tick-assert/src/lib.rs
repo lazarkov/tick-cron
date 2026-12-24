@@ -113,11 +113,16 @@ pub fn validate(expect: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 /// The newest file matching `expect.file`.
-struct Artifact {
-    path: String,
-    size: u64,
-    modified: Timestamp,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    pub path: String,
+    pub size: u64,
+    pub modified: Timestamp,
 }
+
+/// Finds the artifact for an `expect.file` pattern: [`newest_match`] in this process, or the
+/// same search done elsewhere (the executor runs it as the job's user, see [`encode_match`]).
+pub type FindFn<'a> = &'a dyn Fn(&str) -> Result<Artifact, String>;
 
 /// Runs every known assertion in `expect` against `r`. `now` is the reference time for
 /// `expect.newer`. Unknown keys are ignored ([`validate`] reports them). Results are in a stable order.
@@ -126,10 +131,20 @@ pub fn evaluate(
     r: &Run,
     now: Timestamp,
 ) -> Vec<AssertionResult> {
+    evaluate_with(expect, r, now, &newest_match)
+}
+
+/// [`evaluate`] with the `expect.file` search done by `find`.
+pub fn evaluate_with(
+    expect: &BTreeMap<String, String>,
+    r: &Run,
+    now: Timestamp,
+    find: FindFn<'_>,
+) -> Vec<AssertionResult> {
     let expect = extract(expect);
     let mut res = Vec::new();
     let (artifact, file_err) = match expect.get(KEY_FILE) {
-        Some(pattern) => match newest_match(pattern) {
+        Some(pattern) => match find(pattern) {
             Ok(a) => (Some(a), String::new()),
             Err(e) => (None, e),
         },
@@ -206,6 +221,17 @@ pub fn evaluate(
 /// a non-zero exit counts as success. Runs that did not complete (skipped, timed out, observed)
 /// are left alone.
 pub fn apply(r: &mut Run, expect: &BTreeMap<String, String>, now: Timestamp) {
+    apply_with(r, expect, now, &newest_match)
+}
+
+/// [`apply`] with the `expect.file` search done by `find` (only called if `expect.file` is set
+/// and the run is one assertions apply to).
+pub fn apply_with(
+    r: &mut Run,
+    expect: &BTreeMap<String, String>,
+    now: Timestamp,
+    find: FindFn<'_>,
+) {
     let expect = extract(expect);
     if expect.is_empty() || (r.status != RunStatus::Succeeded && r.status != RunStatus::Failed) {
         return;
@@ -215,7 +241,7 @@ pub fn apply(r: &mut Run, expect: &BTreeMap<String, String>, now: Timestamp) {
     if r.status == RunStatus::Failed && !exit_failure {
         return;
     }
-    let results = evaluate(&expect, r, now);
+    let results = evaluate_with(&expect, r, now, find);
     let failed: Vec<String> = results
         .iter()
         .filter(|a| !a.ok)
@@ -244,10 +270,28 @@ fn no_artifact(expect: &BTreeMap<String, String>, file_err: &str) -> String {
     format!("no file to check: {file_err}")
 }
 
-fn newest_match(pattern: &str) -> Result<Artifact, String> {
+/// Most paths an `expect.file` pattern may match: the agent checks it after every run, so a
+/// pattern like `/*/*/*` must not turn into a walk of the whole filesystem.
+pub const MAX_MATCHES: usize = 10_000;
+
+/// The newest non-directory path matching `pattern`, with the rights of this process. Refuses
+/// `**` and stops past [`MAX_MATCHES`] paths.
+pub fn newest_match(pattern: &str) -> Result<Artifact, String> {
+    if pattern.contains("**") {
+        return Err(format!(
+            "{}: recursive ** patterns are not allowed",
+            go::quote(pattern)
+        ));
+    }
     let paths = glob::glob(pattern).map_err(|e| format!("bad glob {}: {e}", go::quote(pattern)))?;
     let mut best: Option<Artifact> = None;
-    for p in paths.flatten() {
+    for (i, p) in paths.flatten().enumerate() {
+        if i >= MAX_MATCHES {
+            return Err(format!(
+                "{} matches more than {MAX_MATCHES} paths",
+                go::quote(pattern)
+            ));
+        }
         let p: PathBuf = p;
         let Ok(md) = std::fs::metadata(&p) else {
             continue;
@@ -271,6 +315,49 @@ fn newest_match(pattern: &str) -> Result<Artifact, String> {
         }
     }
     best.ok_or_else(|| format!("no file matches {pattern}"))
+}
+
+/// Serializes a [`newest_match`] result for [`decode_match`]: the reply of the process that
+/// searched with the job user's rights. `ok SIZE SECONDS NANOS\nPATH` or `err\nMESSAGE`; the
+/// path or message is the rest of the reply, so any byte in it survives.
+pub fn encode_match(res: &Result<Artifact, String>) -> Vec<u8> {
+    match res {
+        Ok(a) => format!(
+            "ok {} {} {}\n{}",
+            a.size,
+            a.modified.as_second(),
+            a.modified.subsec_nanosecond(),
+            a.path
+        )
+        .into_bytes(),
+        Err(e) => format!("err\n{e}").into_bytes(),
+    }
+}
+
+/// Parses an [`encode_match`] reply.
+pub fn decode_match(b: &[u8]) -> Result<Artifact, String> {
+    let s = String::from_utf8_lossy(b);
+    let bad = || "malformed reply from the file check".to_string();
+    let (head, rest) = s.split_once('\n').ok_or_else(bad)?;
+    if head == "err" {
+        return Err(rest.to_string());
+    }
+    let f: Vec<&str> = head.split(' ').collect();
+    let [ok, size, secs, nanos] = f[..] else {
+        return Err(bad());
+    };
+    if ok != "ok" {
+        return Err(bad());
+    }
+    let size = size.parse::<u64>().map_err(|_| bad())?;
+    let secs = secs.parse::<i64>().map_err(|_| bad())?;
+    let nanos = nanos.parse::<i32>().map_err(|_| bad())?;
+    let modified = Timestamp::new(secs, nanos).map_err(|_| bad())?;
+    Ok(Artifact {
+        path: rest.to_string(),
+        size,
+        modified,
+    })
 }
 
 fn round_age(d: i64) -> i64 {

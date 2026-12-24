@@ -1,0 +1,4 @@
+#
+# Regular cron jobs for the iog package
+#
+0 * 	* * *	www-data	[ -x /usr/sbin/iog ] && /usr/sbin/iog

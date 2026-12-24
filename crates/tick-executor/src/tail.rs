@@ -83,13 +83,33 @@ impl Tail {
     }
 }
 
+/// The marker line [`Tail`]'s `Display` puts before a truncated tail is
+/// `MARKER_PREFIX`, the number of dropped bytes, then `MARKER_SUFFIX` (which ends the line).
+const MARKER_PREFIX: &str = "[tick: ";
+const MARKER_SUFFIX: &str = " earlier bytes truncated]\n";
+
+/// Splits a formatted tail (as stored in a run) into the number of bytes dropped from its head,
+/// if its marker line says so, and the retained output. Kept next to `Display` so the two
+/// cannot drift apart.
+pub(crate) fn split_marker(s: &str) -> (Option<u64>, &str) {
+    let parsed = s.strip_prefix(MARKER_PREFIX).and_then(|rest| {
+        let (n, rest) = rest.split_once(MARKER_SUFFIX)?;
+        let n = n.parse::<u64>().ok()?;
+        Some((n, rest))
+    });
+    match parsed {
+        Some((n, rest)) => (Some(n), rest),
+        None => (None, s),
+    }
+}
+
 impl std::fmt::Display for Tail {
     /// The tail (lossy UTF-8), prefixed with a marker line if anything was dropped.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let b = self.bytes();
         let d = self.dropped();
         if d > 0 {
-            writeln!(f, "[tick: {d} earlier bytes truncated]")?;
+            write!(f, "{MARKER_PREFIX}{d}{MARKER_SUFFIX}")?;
         }
         f.write_str(&String::from_utf8_lossy(&b))
     }

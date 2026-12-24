@@ -1,0 +1,16 @@
+[package]
+name = "tick-pam"
+description = "Minimal PAM (Linux-PAM) bindings for running cron jobs: account, credentials, session, environment."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Links libpam (needs libpam0g-dev / pam-devel to build). Off by default so that the workspace
+# builds and tests without PAM headers: without it the crate is a stub that reports PAM as
+# unavailable. Enabled by tick-executor's `pam` feature.
+link = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }

@@ -1,0 +1,55 @@
+# Observe-only Tick: reads cron's own log lines, compares them with the crontabs, and records
+# observed and missed runs in a Tick journal (/var/lib/tick/shadow.db). Executes no job and changes nothing in cron.
+# Run hourly by tick-shadow.timer; safe to enable while cron keeps running every job.
+#
+#   systemctl enable --now tick-shadow.timer
+#   tick logs --journal /var/lib/tick/shadow.db --since 7d   # observed runs; missed ones are
+#                                                            # "skipped", reason "missed: ..."
+[Unit]
+Description=Tick shadow: record cron's runs and missed runs in the Tick journal
+Documentation=file:///usr/share/doc/tick/migration.md man:tick(1)
+After=time-sync.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/tick
+# Its own journal, not tick.service's: tick run reads its journal's history to detect downtime,
+# and cron's observed and missed runs must not count as tick's own when replace mode starts.
+Environment=TICK_SHADOW_JOURNAL=/var/lib/tick/shadow.db
+# --since overlaps the hourly timer; --record is idempotent, so a run seen twice is kept once.
+# Runs fired within the last --grace (2m) are left for the next pass. Add --push (with
+# TICK_SERVER and TICK_TOKEN_FILE in /etc/default/tick) to send the inventory to tickd.
+ExecStart=/usr/bin/tick shadow --record --since 2h --journal ${TICK_SHADOW_JOURNAL} $TICK_SHADOW_ARGS
+StateDirectory=tick
+StateDirectoryMode=0700
+SyslogIdentifier=tick-shadow
+
+# Shadow only reads crontabs and logs and writes /var/lib/tick, so it can be locked down hard.
+# It stays root to read every user's crontab in /var/spool/cron and /var/log/syslog.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tick
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# AF_UNIX: journalctl, NSS and the tick-uplink pipe; AF_INET/6 (+ NETLINK for the resolver):
+# --push to tickd.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# ...except fchown: SQLite, running as root, gives new -wal/-shm files the database's owner.
+SystemCallFilter=@chown
+# Reading every user's 0600 crontab in the 1730 spool needs CAP_DAC_READ_SEARCH; nothing else.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH

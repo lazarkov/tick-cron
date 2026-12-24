@@ -1,0 +1,4 @@
+#
+# Regular cron jobs for the mythtv-status package
+#
+*/10 *	* * *	root	[ -x /usr/sbin/mythtv-update-motd ] && /usr/sbin/mythtv-update-motd > /dev/null

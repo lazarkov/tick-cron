@@ -1,0 +1,39 @@
+#!/bin/sh
+# postrm for tick. Leaves the crontab group, /var/spool/cron and every crontab alone: they
+# belong to the admin (and to cron, if installed). Purge deletes only Tick's own state, and
+# /etc/pam.d/cron if postinst installed it and it is unchanged and not cron's (remove keeps it).
+set -e
+
+case "$1" in
+purge)
+	# /etc/pam.d/cron, if postinst installed it and it is still exactly that file and no
+	# package (cron) has taken it over since. Otherwise it stays.
+	if [ -f /var/lib/tick/pam.d-cron.sha256 ] && [ -f /etc/pam.d/cron ] &&
+		! dpkg-query -S /etc/pam.d/cron >/dev/null 2>&1 &&
+		[ "$(sha256sum /etc/pam.d/cron | cut -d' ' -f1)" = "$(cat /var/lib/tick/pam.d-cron.sha256)" ]; then
+		rm -f /etc/pam.d/cron
+	fi
+	rm -rf /var/lib/tick
+	dpkg-statoverride --list /usr/bin/tick-crontab >/dev/null 2>&1 &&
+		dpkg-statoverride --remove /usr/bin/tick-crontab >/dev/null 2>&1 || true
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+	fi
+	;;
+remove)
+	# Disable: remove the enablement symlinks, so a reinstall starts out disabled again.
+	if command -v deb-systemd-helper >/dev/null; then
+		deb-systemd-helper purge tick.service tick-shadow.timer >/dev/null || true
+	fi
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+	fi
+	;;
+upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+*)
+	echo "postrm called with unknown argument '$1'" >&2
+	exit 1
+	;;
+esac
+
+exit 0

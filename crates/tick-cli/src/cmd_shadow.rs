@@ -259,25 +259,25 @@ pub fn read_cron_logs(
     if !used.is_empty() {
         return Ok((buf, used));
     }
-    let out = std::process::Command::new("journalctl")
-        .args([
-            "--no-pager",
-            "-q",
-            "-o",
-            "short-iso",
-            "-t",
-            "CRON",
-            "-t",
-            "CROND",
-            "-t",
-            "crond",
-            "-t",
-            "cron",
-        ])
-        .arg("--since")
-        .arg(format!("@{}", since.as_second().max(0)))
-        .stdin(std::process::Stdio::null())
-        .output();
+    let mut cmd = std::process::Command::new("journalctl");
+    cmd.args([
+        "--no-pager",
+        "-q",
+        "-o",
+        "short-iso",
+        "-t",
+        "CRON",
+        "-t",
+        "CROND",
+        "-t",
+        "crond",
+        "-t",
+        "cron",
+    ])
+    .arg("--since")
+    .arg(format!("@{}", since.as_second().max(0)))
+    .stdin(std::process::Stdio::null());
+    let out = tick_executor::supervise::output(&mut cmd);
     match out {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
             "no cron log found (tried {} and journalctl); pass --log FILE",

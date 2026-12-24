@@ -163,7 +163,7 @@ impl Tickd {
     fn agent(&self, dir: &Path, text: &str, clock: Arc<FakeClock>) -> Agent {
         let mut a = Agent::new(dir, text, clock);
         a.app.app.crontab = crate::integration::crontab_parser();
-        a.factory = Arc::new(crate::integration::new_uplink) as UplinkFactory;
+        a.factory = Arc::new(crate::uplink_proc::thread_uplink) as UplinkFactory;
         a.cfg.url = self.url.clone();
         a.cfg.token = self.token.clone();
         a

@@ -15,7 +15,7 @@ fn test_spec(name: &str, cmd: &str) -> TestSpec {
     let h = home.path().to_string_lossy().into_owned();
     TestSpec {
         spec: Spec {
-            job_id: format!("job-{name}"),
+            job_id: format!("job-{name}").into(),
             command: cmd.to_string(),
             env: Some(Arc::new(cron_env(
                 &Account {
@@ -24,7 +24,7 @@ fn test_spec(name: &str, cmd: &str) -> TestSpec {
                 },
                 &BTreeMap::new(),
             ))),
-            lock_dir: home.path().join("locks"),
+            lock_dir: Some(home.path().join("locks").into()),
             ..Spec::default()
         },
         _home: home,
@@ -629,9 +629,7 @@ fn test_with_defaults() {
     let s = with_defaults(Spec::default());
     assert_eq!(s.env.as_ref().unwrap()["PATH"], CRON_PATH);
     assert!(
-        s.shell == CRON_SHELL
-            && s.max_output == DEFAULT_MAX_OUTPUT
-            && !s.lock_dir.as_os_str().is_empty(),
+        s.shell == CRON_SHELL && s.max_output == DEFAULT_MAX_OUTPUT && s.lock_dir.is_some(),
         "{s:?}"
     );
     // An env without SHELL or HOME falls back to /bin/sh and /.
@@ -651,14 +649,14 @@ fn test_with_defaults() {
     let s = with_defaults(Spec {
         env: Some(Arc::new(env)),
         max_output: 7,
-        lock_dir: "/x".into(),
+        lock_dir: Some(Path::new("/x").into()),
         ..Spec::default()
     });
     assert!(
         s.shell == "/bin/bash"
             && s.dir == "/tmp"
             && s.max_output == 7
-            && s.lock_dir == Path::new("/x"),
+            && s.lock_dir.as_deref() == Some(Path::new("/x")),
         "{s:?}"
     );
 }
@@ -673,7 +671,7 @@ fn test_run_with_bare_environment() {
         job_id: "bare".into(),
         command: "pwd".into(),
         env: Some(Arc::new(env)),
-        lock_dir: dir.path().to_path_buf(),
+        lock_dir: Some(dir.path().into()),
         ..Spec::default()
     };
     let r = Local::default().run(&bg(), &s, now());
@@ -719,7 +717,7 @@ fn test_lock_dir_unusable() {
     let file = dir.path().join("file");
     fs::write(&file, b"").unwrap();
     t.spec.lock = true;
-    t.spec.lock_dir = file.join("locks"); // a path under a regular file
+    t.spec.lock_dir = Some(file.join("locks").into()); // a path under a regular file
     let r = Local::default().run(&bg(), &t.spec, now());
     check_filled(&r);
     assert!(
@@ -950,4 +948,278 @@ Anonymous: 0 kB
             .exit_code,
         0
     );
+}
+
+/// A job leads its own session (no controlling terminal) and its own process group.
+#[cfg(target_os = "linux")]
+#[test]
+fn jobs_run_in_their_own_session() {
+    // /proc/self/stat fields 5 and 6 are the pgid and session id; $$ is the shell's pid.
+    let t = test_spec(
+        "session",
+        r#"set -- $(cut -d')' -f2 /proc/$$/stat); echo "pid=$$ pgid=$3 sid=$4""#,
+    );
+    let r = Local::default().run(&bg(), &t.spec, now());
+    let out = r.stdout_tail.trim().to_string();
+    let pid = out.split(' ').next().unwrap().trim_start_matches("pid=");
+    assert_eq!(out, format!("pid={pid} pgid={pid} sid={pid}"), "{r:?}");
+}
+
+/// Root enters the job's directory as the job's user: a HOME the user cannot enter fails the
+/// job, as under cron, instead of starting it in a directory only root can reach.
+#[cfg(target_os = "linux")]
+#[test]
+fn root_enters_the_directory_as_the_user() {
+    if !is_root() || proc::credential_for("nobody").ok().flatten().is_none() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let private = d.path().join("private");
+    fs::create_dir(&private).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut t = test_spec("chdir", "pwd");
+    t.spec.user = "nobody".into();
+    t.spec.lock_dir = None;
+    t.spec.dir = private.to_string_lossy().into_owned();
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::Failed, "{r:?}");
+    assert!(r.reason.contains("permission denied"), "{r:?}");
+    t.spec.dir = "/".into();
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::Succeeded, "{r:?}");
+    assert_eq!(r.stdout_tail, "/\n");
+}
+
+#[test]
+fn lock_files_never_follow_symlinks() {
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("target");
+    let path = lock_path(d.path(), "job");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(matches!(acquire_lock(&path), Err(LockError::Io(_))));
+    assert!(!target.exists(), "the symlink was followed");
+}
+
+/// Whether `pid` is gone: no process, or (on Linux, where an orphan may wait for a reaper) at
+/// most a zombie.
+fn process_gone(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z');
+    }
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err()
+}
+
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The shell exits on SIGTERM; a grandchild that ignores it and holds no pipe is killed by the
+/// final SIGKILL, which (on Linux and macOS) is sent while the shell is still an unreaped
+/// zombie, so its process group id cannot have been reused. The run reports the shell's own status.
+#[test]
+fn final_kill_reaches_stragglers_after_the_shell_exited() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidf = dir.path().join("pid");
+    let mut t = test_spec(
+        "straggler",
+        &format!(
+            "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 </dev/null & echo $! > {}; sleep 30",
+            pidf.display()
+        ),
+    );
+    t.spec.timeout = Duration::from_millis(300);
+    let start = Instant::now();
+    let r = Local {
+        kill_grace: Duration::from_secs(20),
+        ..Local::default()
+    }
+    .run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::TimedOut, "{r:?}");
+    assert!(r.reason.contains("killed by signal terminated"), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "waited for the kill grace: {:?}",
+        start.elapsed()
+    );
+    let pid: i32 = fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
+    wait_until("the straggler survived the final SIGKILL", || {
+        process_gone(pid)
+    });
+}
+
+/// The supervisor sees the exit without reaping: the status is still there for `wait` (the
+/// orphan reaper's bookkeeping exists on Linux only).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn exit_is_seen_without_reaping() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg("read x");
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = supervise::spawn(&mut cmd).unwrap();
+    let pid = child.id();
+    assert_eq!(supervise::exited(pid), Some(false), "running");
+    drop(child.child().stdin.take()); // EOF: `read` fails, the shell exits 1
+    wait_until("exit not seen", || supervise::exited(pid) == Some(true));
+    assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(1));
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg("exit 7");
+    let mut child = supervise::spawn(&mut cmd).unwrap();
+    let pid = child.id();
+    #[cfg(target_os = "linux")]
+    assert!(supervise::orphans::is_managed(pid));
+    wait_until("exit not seen", || supervise::exited(pid) == Some(true));
+    assert_eq!(supervise::exited(pid), Some(true), "seen twice: not reaped");
+    #[cfg(target_os = "linux")]
+    assert!(supervise::orphans::is_managed(pid), "managed until reaped");
+    let st = child.try_wait().unwrap().expect("still waitable");
+    assert_eq!(st.code(), Some(7));
+    #[cfg(target_os = "linux")]
+    assert!(!supervise::orphans::is_managed(pid), "released by the reap");
+    // Waiting again answers from the record: nothing is released twice (the pid may belong
+    // to a newer managed child by now).
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(7));
+    // A running child stays managed through a try_wait that finds it running.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg("read x");
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = supervise::spawn(&mut cmd).unwrap();
+    let pid = child.id();
+    assert_eq!(child.try_wait().unwrap(), None);
+    #[cfg(target_os = "linux")]
+    assert!(supervise::orphans::is_managed(pid));
+    // Dropped unreaped: handed to the reaper.
+    drop(child);
+    #[cfg(target_os = "linux")]
+    assert!(!supervise::orphans::is_managed(pid));
+    let _ = pid;
+}
+
+/// With `adopt_orphans`, a job's background process that outlives it is reparented to tick and
+/// reaped when it exits, instead of staying a zombie.
+#[cfg(target_os = "linux")]
+#[test]
+fn orphans_of_jobs_are_reaped() {
+    adopt_orphans().unwrap();
+    adopt_orphans().unwrap(); // idempotent
+    let t = test_spec("orphan", "(sleep 1 >/dev/null 2>&1 </dev/null & echo $!)");
+    let r = Local::default().run(&bg(), &t.spec, now());
+    assert_eq!(r.status, RunStatus::Succeeded, "{r:?}");
+    let pid: i32 = r.stdout_tail.trim().parse().unwrap();
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    if let Some(rest) = stat.rsplit(')').next() {
+        let ppid: u32 = rest.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(ppid, std::process::id(), "not adopted: {stat}");
+    }
+    // Gone entirely, not a zombie.
+    wait_until("the orphan was not reaped", || {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+}
+
+/// Orphans left in tick's own session (a grandchild of one of tick's helpers, not of a job)
+/// are reaped too.
+#[cfg(target_os = "linux")]
+#[test]
+fn orphans_in_ticks_own_session_are_reaped() {
+    adopt_orphans().unwrap();
+    let o = supervise::output(
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.3 >/dev/null 2>&1 </dev/null & echo $!")
+            .stdin(std::process::Stdio::null()),
+    )
+    .unwrap();
+    assert!(o.status.success());
+    let pid: i32 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap();
+    let sid = |p: i32| {
+        fs::read_to_string(format!("/proc/{p}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit(')')
+                    .next()?
+                    .split_whitespace()
+                    .nth(4)?
+                    .parse::<i32>()
+                    .ok()
+            })
+    };
+    if let Some(s) = sid(pid) {
+        assert_eq!(
+            Some(s),
+            sid(std::process::id() as i32),
+            "not in tick's session"
+        );
+    }
+    wait_until("the orphan in tick's session was not reaped", || {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    });
+}
+
+/// The reaper never takes the exit status of a child someone waits for (managed: jobs, and
+/// tick's other children, whatever their session), even while it sweeps non-stop, and with
+/// pids freed and reused all the while.
+#[cfg(target_os = "linux")]
+#[test]
+fn reaper_never_steals_a_waited_childs_status() {
+    adopt_orphans().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sweeper = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                n += supervise::orphans::sweep();
+            }
+            n
+        })
+    };
+    let jobs: Vec<_> = (0..8)
+        .map(|i| {
+            thread::spawn(move || {
+                let t = test_spec(&format!("steal{i}"), "exit 3");
+                for _ in 0..5 {
+                    let r = Local::default().run(&bg(), &t.spec, now());
+                    assert_eq!((r.status, r.exit_code), (RunStatus::Failed, 3), "{r:?}");
+                }
+                for _ in 0..5 {
+                    let st = supervise::status(Command::new("/bin/sh").arg("-c").arg("exit 5"));
+                    assert_eq!(st.unwrap().code(), Some(5));
+                    // A child of tick's own that starts a session of its own.
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.arg("-c").arg("echo out; exit 6");
+                    proc::set_process_group(&mut cmd);
+                    let o = supervise::output(&mut cmd).unwrap();
+                    assert_eq!((o.status.code(), &o.stdout[..]), (Some(6), &b"out\n"[..]));
+                    // Polled, as the file check and sendmail wait.
+                    let mut c =
+                        supervise::spawn(Command::new("/bin/sh").arg("-c").arg("exit 4")).unwrap();
+                    let st = loop {
+                        if let Some(st) = c.try_wait().unwrap() {
+                            break st;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    };
+                    assert_eq!(st.code(), Some(4));
+                }
+            })
+        })
+        .collect();
+    for j in jobs {
+        j.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sweeper.join().unwrap();
 }

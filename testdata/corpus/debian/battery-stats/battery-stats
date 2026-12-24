@@ -1,0 +1,2 @@
+# Collect battery status ever 10 minutes
+*/10 * * * *     root    if [ -x /usr/share/battery-stats/collect-csv ]; then /usr/share/battery-stats/collect-csv ; fi

@@ -712,6 +712,88 @@ fn test_scheduler_reload() {
     );
 }
 
+#[test]
+fn watch_checks_run_on_the_scheduler_thread() {
+    let clk = FakeClock::new(base());
+    let fx = Arc::new(FakeExec::default());
+    let mut s = Scheduler::new(vec![job("m", every(minute()), false)], fx.clone());
+    s.clock = Some(clk.clone());
+    let (hup_tx, hup) = crossbeam_channel::bounded(1);
+    let (changed_tx, changed) = crossbeam_channel::bounded(1);
+    let checks: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let c = checks.clone();
+    s.watch = Some(Watch {
+        hup,
+        changed,
+        every: Duration::ZERO,
+        check: Arc::new(move |force| {
+            c.lock().unwrap().push(force);
+            force.then(|| {
+                vec![
+                    job("m", every(minute()), false),
+                    job("n", every(minute()), false),
+                ]
+            })
+        }),
+    });
+    let s = Arc::new(s);
+    let ctx = Context::new();
+    let handle = {
+        let (s, ctx) = (s.clone(), ctx.clone());
+        thread::spawn(move || s.run(&ctx))
+    };
+    clk.wait_blocked();
+    changed_tx.send(()).unwrap(); // nothing changed: no reload
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while checks.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.next_fire("n").is_none());
+    hup_tx.send(()).unwrap();
+    while s.next_fire("n").is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.next_fire("n").is_some(), "SIGHUP reloads unconditionally");
+    clk.wait_blocked();
+    clk.set(add(base(), 30)); // 10:01:00
+    clk.wait_blocked();
+    ctx.cancel();
+    handle.join().unwrap();
+    let mut calls = fx.snapshot();
+    calls.sort();
+    assert_eq!(calls.join(","), "m@10:01:00,n@10:01:00");
+    assert_eq!(*checks.lock().unwrap(), vec![false, true]);
+}
+
+#[test]
+fn watch_polls_sources_nothing_notifies_about() {
+    let fx = Arc::new(FakeExec::default());
+    let mut s = Scheduler::new(vec![], fx);
+    s.clock = Some(FakeClock::new(base()));
+    let n = Arc::new(Mutex::new(0));
+    let c = n.clone();
+    s.watch = Some(Watch {
+        hup: crossbeam_channel::never(),
+        changed: crossbeam_channel::never(),
+        every: Duration::from_millis(5),
+        check: Arc::new(move |force| {
+            assert!(!force);
+            *c.lock().unwrap() += 1;
+            None
+        }),
+    });
+    let ctx = Context::new();
+    let (s, c2) = (Arc::new(s), ctx.clone());
+    let handle = thread::spawn(move || s.run(&c2));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while *n.lock().unwrap() < 3 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    ctx.cancel();
+    handle.join().unwrap();
+    assert!(*n.lock().unwrap() >= 3);
+}
+
 // ---- Rust-only checks ----
 
 #[test]

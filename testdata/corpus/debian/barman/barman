@@ -1,0 +1,3 @@
+# /etc/cron.d/barman: crontab entries for the barman package
+MAILTO=root
+* * * * * barman [ -x /usr/bin/barman ] && /usr/bin/barman -q cron

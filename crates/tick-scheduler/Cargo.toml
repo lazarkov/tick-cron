@@ -15,5 +15,7 @@ sha1.workspace = true
 crossbeam-channel.workspace = true
 
 [dev-dependencies]
+# The soak test drives real cron expressions through the scheduler.
+tick-cronexpr.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

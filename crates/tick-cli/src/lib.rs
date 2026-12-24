@@ -7,6 +7,7 @@
 //! outside this worktree are reached only through [`integration`].
 #![forbid(unsafe_code)]
 
+pub mod cmd_crontab;
 pub mod cmd_doctor;
 pub mod cmd_exec;
 pub mod cmd_logs;
@@ -18,19 +19,20 @@ pub mod crontab;
 pub mod flags;
 pub mod integration;
 pub mod jobs;
+pub mod signals;
 pub mod uplink;
+pub mod uplink_proc;
 
 #[cfg(test)]
 mod testsupport;
 
-use crossbeam_channel::Receiver;
 use flags::{FlagError, FlagSet};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tick_executor::{Context, Output};
+use tick_executor::Output;
 
 /// A subcommand implemented outside this crate (`validate`, `next`).
 pub type ExternalMain =
@@ -39,64 +41,7 @@ pub type ExternalMain =
 /// Looks up an environment variable.
 pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// Cancellation and reload signals for one command.
-pub struct SignalScope {
-    /// Canceled on SIGINT or SIGTERM.
-    pub ctx: Context,
-    /// Receives on SIGHUP (only when asked for).
-    pub hup: Receiver<()>,
-    handle: Option<signal_hook::iterator::Handle>,
-}
-
-impl SignalScope {
-    /// A scope driven by the caller (tests): `ctx` and `hup` are used as given.
-    pub fn manual(ctx: Context, hup: Receiver<()>) -> SignalScope {
-        SignalScope {
-            ctx,
-            hup,
-            handle: None,
-        }
-    }
-
-    /// Real signal handling: SIGINT/SIGTERM cancel the context; with `hup`, SIGHUP is delivered
-    /// on the channel. Handlers are removed when the scope drops.
-    pub fn system(hup: bool) -> SignalScope {
-        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-        let ctx = Context::new();
-        let (htx, hrx) = crossbeam_channel::bounded(1);
-        let mut sigs = vec![SIGINT, SIGTERM];
-        if hup {
-            sigs.push(SIGHUP);
-        }
-        let Ok(mut signals) = signal_hook::iterator::Signals::new(&sigs) else {
-            return SignalScope::manual(ctx, hrx);
-        };
-        let handle = signals.handle();
-        let c = ctx.clone();
-        std::thread::spawn(move || {
-            for sig in signals.forever() {
-                if sig == SIGHUP {
-                    let _ = htx.try_send(());
-                } else {
-                    c.cancel();
-                }
-            }
-        });
-        SignalScope {
-            ctx,
-            hup: hrx,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for SignalScope {
-    fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            h.close();
-        }
-    }
-}
+pub use signals::{Changes, SignalScope};
 
 /// Everything a command needs from the outside world.
 #[derive(Clone)]
@@ -199,6 +144,11 @@ struct Command {
 
 const COMMANDS: &[Command] = &[
     Command {
+        name: "crontab",
+        summary: "install, list, edit or remove a user crontab (crontab(1); also as argv[0])",
+        run: cmd_crontab::cmd_crontab,
+    },
+    Command {
         name: "doctor",
         summary: "diagnose \"works in my shell, not in cron\" for a command or job",
         run: cmd_doctor::cmd_doctor,
@@ -265,6 +215,29 @@ pub fn usage(app: &App) {
         s.push_str(&format!("  {:<10} {}\n", c.name, c.summary));
     }
     app.err(&s);
+}
+
+/// The binary's entry point: a multi-call dispatch on `argv0` (invoked as `crontab` or
+/// `tick-crontab` it is `tick crontab`), and the setgid guard. When the binary was started with
+/// borrowed ids (`privs` elevated: installed setgid `crontab`, as Debian's crontab is), only
+/// the crontab command runs; every other command could run arbitrary programs or open
+/// arbitrary paths with the borrowed group, so it is refused. See [`cmd_crontab`].
+pub fn run_entry(app: &App, argv0: &str, args: &[String], privs: cmd_crontab::Privs) -> i32 {
+    let base = std::path::Path::new(argv0)
+        .file_name()
+        .map(|b| b.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if base == "crontab" || base == "tick-crontab" {
+        return cmd_crontab::crontab_with_privs(app, args, privs);
+    }
+    if privs.elevated() {
+        if args.first().map(String::as_str) == Some("crontab") {
+            return cmd_crontab::crontab_with_privs(app, &args[1..], privs);
+        }
+        app.err("tick: running with set-id privileges: only the crontab command is allowed\n");
+        return 1;
+    }
+    run_main(app, args)
 }
 
 /// Dispatches to a subcommand and returns the exit code.

@@ -1,0 +1,3 @@
+# /etc/cron.d/fwanalog: fwanalog entries for daily analysis / log-email
+
+59 23	* * *   root	test -x /usr/lib/fwanalog/cron && /usr/lib/fwanalog/cron 2> /dev/null

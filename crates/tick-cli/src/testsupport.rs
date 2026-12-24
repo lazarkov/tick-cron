@@ -409,7 +409,7 @@ impl TestApp {
 
     /// Points the control-plane env at the fake tickd and the journal into `dir`.
     pub fn cp_env(&self, dir: &std::path::Path) {
-        self.setenv(crate::uplink::ENV_SERVER, "http://tickd.test");
+        self.setenv(crate::uplink::ENV_SERVER, "https://tickd.test");
         self.setenv(crate::uplink::ENV_TOKEN, "tkh_test");
         self.setenv(crate::uplink::ENV_HOST, "web1");
         self.setenv(
@@ -558,7 +558,7 @@ impl Agent {
         Agent {
             factory: app.cp.factory(),
             cfg: UplinkConfig {
-                url: "http://tickd.test".into(),
+                url: "https://tickd.test".into(),
                 host: "web1".into(),
                 token: "tkh_test".into(),
                 spool_dir: spool.clone(),

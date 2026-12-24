@@ -3,15 +3,23 @@
 //! | Method | Path | Auth |
 //! |---|---|---|
 //! | GET | `/healthz` | none |
+//! | GET | `/`, `/ui`, `/ui/app.js`, `/ui/app.css` (the web UI; it reads the admin API) | none |
 //! | POST | `/v1/runs` | host or admin |
 //! | PUT | `/v1/hosts/{host}/jobs` | that host or admin |
 //! | POST | `/v1/hosts/{host}/token` | admin |
 //! | POST | `/v1/ping/{token}[/start\|/fail]` | the ping token |
 //! | GET | `/v1/jobs`, `/v1/jobs/{id}/runs`, `/v1/alerts`, `/v1/audit` | admin |
+//! | GET | `/v1/destinations` (configured alert destinations, no secrets) | admin |
+//! | GET | `/v1/jobs/{id}/routes` (how the job's alerts are routed) | admin |
+//!
+//! An inventory push whose `alert=` annotation names an unknown or unconfigured destination
+//! is still accepted: the job's alerts fall back to the default route, the problem is written
+//! to the audit log (action `alert-route`) and returned in the response's `warnings`.
 //!
 //! Errors are `{"error": "..."}`. A known path with the wrong method answers 405 with `Allow`.
 use crate::duration::{go_quote, parse_go_atoi};
 use crate::engine::{Engine, EngineError};
+use crate::notify::Router;
 use crate::store::{Store, StoreError, schedule_changed};
 use crate::{hash_token, new_token};
 use axum::body::Body;
@@ -51,6 +59,9 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     pub max_batch: usize,
     pub max_jobs: usize,
+    /// The alert router, to validate `alert=` annotations at inventory time and to show
+    /// destinations (None: annotations are not checked and no destinations are listed).
+    pub alert_router: Option<Arc<Router>>,
 }
 
 impl ServerConfig {
@@ -63,6 +74,7 @@ impl ServerConfig {
             max_body_bytes: 0,
             max_batch: 0,
             max_jobs: 0,
+            alert_router: None,
         }
     }
 }
@@ -85,11 +97,14 @@ pub struct IngestResult {
 }
 
 /// The response to `PUT /v1/hosts/{host}/jobs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InventoryResult {
     pub added: usize,
     pub removed: usize,
     pub changed: usize,
+    /// Problems that did not reject the push, e.g. unknown alert destinations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The response to `POST /v1/ping/{token}[/start|/fail]`.
@@ -110,6 +125,7 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RouteId {
     Healthz,
+    Ui(crate::ui::Asset),
     PostRuns,
     PutJobs,
     HostToken,
@@ -118,10 +134,25 @@ enum RouteId {
     Runs,
     Alerts,
     Audit,
+    Destinations,
+    Routes,
 }
 
 const ROUTES: &[(Method, &str, RouteId)] = &[
     (Method::GET, "/healthz", RouteId::Healthz),
+    (Method::GET, "/", RouteId::Ui(crate::ui::Asset::Index)),
+    (Method::GET, "/ui", RouteId::Ui(crate::ui::Asset::Index)),
+    (Method::GET, "/ui/", RouteId::Ui(crate::ui::Asset::Index)),
+    (
+        Method::GET,
+        "/ui/app.js",
+        RouteId::Ui(crate::ui::Asset::Script),
+    ),
+    (
+        Method::GET,
+        "/ui/app.css",
+        RouteId::Ui(crate::ui::Asset::Style),
+    ),
     (Method::POST, "/v1/runs", RouteId::PostRuns),
     (Method::PUT, "/v1/hosts/{host}/jobs", RouteId::PutJobs),
     (Method::POST, "/v1/hosts/{host}/token", RouteId::HostToken),
@@ -144,6 +175,8 @@ const ROUTES: &[(Method, &str, RouteId)] = &[
     (Method::GET, "/v1/jobs/{id}/runs", RouteId::Runs),
     (Method::GET, "/v1/alerts", RouteId::Alerts),
     (Method::GET, "/v1/audit", RouteId::Audit),
+    (Method::GET, "/v1/destinations", RouteId::Destinations),
+    (Method::GET, "/v1/jobs/{id}/routes", RouteId::Routes),
 ];
 
 /// Methods tried when deciding between 404 and 405 (the order of the `Allow` header).
@@ -236,6 +269,7 @@ async fn dispatch(State(s): State<Srv>, req: Request) -> Response {
     };
     match route {
         RouteId::Healthz => json(StatusCode::OK, &serde_json::json!({"status": "ok"})),
+        RouteId::Ui(a) => crate::ui::response(a),
         RouteId::Ping(status) => ping(r, &cap(&mut caps), status).await,
         _ => {
             let p = match authenticate(&s, &parts.headers) {
@@ -261,6 +295,8 @@ async fn dispatch(State(s): State<Srv>, req: Request) -> Response {
                 RouteId::Jobs => get_jobs(r),
                 RouteId::Runs => get_runs(r, &cap(&mut caps)),
                 RouteId::Alerts => get_alerts(r),
+                RouteId::Destinations => Ok(json(StatusCode::OK, &alert_router(&s).destinations())),
+                RouteId::Routes => get_routes(r, &cap(&mut caps)),
                 _ => get_audit(r),
             };
             res.unwrap_or_else(|e| internal(&parts.method, parts.uri.path(), &e.to_string()))
@@ -594,12 +630,50 @@ async fn put_jobs(r: Req<'_>, p: &Principal, host: &str) -> HandlerResult {
             tracing::error!(job = %c.new.id, err = %e, "resolve missed alert after schedule change");
         }
     }
+    let mut warnings = Vec::new();
+    let router = s.alert_router.clone();
+    let alert = |j: &JobSpec| j.annotations.get(tick_api::annotations::ALERT).cloned();
+    let touched = d.added.iter().chain(
+        d.changed
+            .iter()
+            .filter(|c| alert(&c.old) != alert(&c.new))
+            .map(|c| &c.new),
+    );
+    for j in touched {
+        let Some(msg) = router.as_ref().and_then(|r| route_warning(r, j)) else {
+            continue;
+        };
+        tracing::warn!(host, job = %j.id, "{msg}");
+        audit(&j.id, "alert-route", msg.clone());
+        warnings.push(msg);
+    }
     let res = InventoryResult {
         added: d.added.len(),
         removed: d.removed.len(),
         changed: d.changed.len(),
+        warnings,
     };
     Ok(json(StatusCode::OK, &res))
+}
+
+/// The configured router, or an empty one.
+fn alert_router(s: &ServerConfig) -> Arc<Router> {
+    s.alert_router.clone().unwrap_or_default()
+}
+
+/// Why some of `j`'s alert routes are rejected, or None if they all resolve.
+pub fn route_warning(router: &Router, j: &JobSpec) -> Option<String> {
+    let plan = router.plan(j);
+    if plan.rejected.is_empty() {
+        return None;
+    }
+    let name = if j.name.is_empty() { &j.id } else { &j.name };
+    Some(format!(
+        "job {name}: alert={}: {}; alerts also go to the default route {}",
+        go_quote(plan.annotation.as_deref().unwrap_or_default()),
+        plan.rejected.join("; "),
+        go_quote(&plan.default)
+    ))
 }
 
 fn tz_suffix(tz: &str) -> String {
@@ -824,6 +898,17 @@ fn get_alerts(r: Req<'_>) -> HandlerResult {
         s.store.job_alerts(&job, open_only)?
     };
     Ok(json(StatusCode::OK, &alerts))
+}
+
+fn get_routes(r: Req<'_>, id: &str) -> HandlerResult {
+    let s = r.s;
+    let Some(rec) = s.store.job(id)? else {
+        return Ok(err(
+            StatusCode::NOT_FOUND,
+            &format!("unknown job {}", go_quote(id)),
+        ));
+    };
+    Ok(json(StatusCode::OK, &alert_router(s).plan(&rec.spec)))
 }
 
 fn get_audit(r: Req<'_>) -> HandlerResult {

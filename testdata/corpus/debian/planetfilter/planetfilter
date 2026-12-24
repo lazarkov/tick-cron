@@ -1,0 +1,2 @@
+MAILTO=root
+51 *	* * *	planetfilter	[ -x /usr/share/planetfilter/update-feeds ] && chronic /usr/share/planetfilter/update-feeds

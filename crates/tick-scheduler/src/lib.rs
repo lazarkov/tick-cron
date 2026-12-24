@@ -77,7 +77,8 @@ impl Clock for RealClock {
 /// One schedulable job.
 #[derive(Clone, Default)]
 pub struct Job {
-    pub id: String,
+    /// Shared with `spec.job_id` and the planner (one copy per job).
+    pub id: Arc<str>,
     /// `None` for @reboot-only jobs.
     pub schedule: Option<Arc<dyn Schedule>>,
     /// Run once at scheduler start (@reboot).
@@ -120,10 +121,24 @@ pub struct Scheduler {
     pub on_idle: Option<Arc<dyn Fn() + Send + Sync>>,
     /// How long running jobs get after the context ends before being canceled (default 30s).
     pub shutdown_grace: Duration,
+    /// Reload checks run on the scheduler thread (see [`Watch`]); `None`: only [`Scheduler::reload`].
+    pub watch: Option<Watch>,
 
     planner: Mutex<Option<Planner>>,
     reload_tx: Sender<Vec<Job>>,
     reload_rx: Receiver<Vec<Job>>,
+}
+
+/// When to look for a new job set, checked on the scheduler's own thread (no reload thread).
+pub struct Watch {
+    /// Reload now, changed or not (SIGHUP): `check(true)`.
+    pub hup: Receiver<()>,
+    /// Something may have changed (file notifications): `check(false)`.
+    pub changed: Receiver<()>,
+    /// Also `check(false)` this often, for sources nothing notifies about; zero: never.
+    pub every: Duration,
+    /// The new job set, or `None` when there is nothing to reload. The flag forces a reload.
+    pub check: Arc<dyn Fn(bool) -> Option<Vec<Job>> + Send + Sync>,
 }
 
 /// The shortest time to the next fire that counts as idle (see [`Scheduler::on_idle`]): a
@@ -200,6 +215,7 @@ impl Scheduler {
             max_sleep: Duration::ZERO,
             on_idle: None,
             shutdown_grace: Duration::ZERO,
+            watch: None,
             planner: Mutex::new(None),
             reload_tx,
             reload_rx,
@@ -297,6 +313,20 @@ impl Scheduler {
         } else {
             self.max_sleep
         };
+        let never = crossbeam_channel::never();
+        let (hup, changed, poll) = match &self.watch {
+            Some(w) => (
+                &w.hup,
+                &w.changed,
+                if w.every.is_zero() {
+                    crossbeam_channel::never()
+                } else {
+                    crossbeam_channel::tick(w.every)
+                },
+            ),
+            None => (&never, &never, crossbeam_channel::never()),
+        };
+        let check = |force: bool| self.watch.as_ref().and_then(|w| (w.check)(force));
         loop {
             let now = clk.now();
             let (due, missed, wake) = {
@@ -371,25 +401,28 @@ impl Scheduler {
                 busy = false;
             }
             let timer = clk.after(sleep);
-            select! {
+            let new_jobs = select! {
                 recv(ctx.done()) -> _ => {
                     self.drain(&wg, &job_ctx);
                     return ctx.err().unwrap_or(ContextError::Canceled);
                 }
-                recv(timer) -> _ => {}
-                recv(self.reload_rx) -> new_jobs => {
-                    // Running jobs keep running; fire times already handled are not repeated.
-                    let Ok(new_jobs) = new_jobs else { continue };
-                    let now = clk.now();
-                    let mut guard = self.lock_planner();
-                    let (ids, p) = self.build(&new_jobs, now, guard.as_ref());
-                    reloaded = Some(new_jobs);
-                    slots = ids;
-                    *guard = Some(p);
-                    drop(guard);
-                    self.logf(&format!("scheduler: reloaded {} job(s)", slots.len()));
-                    busy = true;
-                }
+                recv(timer) -> _ => None,
+                recv(self.reload_rx) -> new_jobs => new_jobs.ok(),
+                recv(hup) -> _ => check(true),
+                recv(changed) -> _ => check(false),
+                recv(poll) -> _ => check(false),
+            };
+            if let Some(new_jobs) = new_jobs {
+                // Running jobs keep running; fire times already handled are not repeated.
+                let now = clk.now();
+                let mut guard = self.lock_planner();
+                let (ids, p) = self.build(&new_jobs, now, guard.as_ref());
+                reloaded = Some(new_jobs);
+                slots = ids;
+                *guard = Some(p);
+                drop(guard);
+                self.logf(&format!("scheduler: reloaded {} job(s)", slots.len()));
+                busy = true;
             }
         }
     }
@@ -409,10 +442,10 @@ impl Scheduler {
         let mut seen: HashSet<&str> = HashSet::with_capacity(jobs.len());
         let mut slots = Vec::with_capacity(jobs.len());
         let mut plan = Vec::new();
-        let mut last: HashMap<String, Timestamp> = HashMap::new();
+        let mut last: HashMap<&str, Timestamp> = HashMap::new();
         let prev_last = prev.map(Planner::last_fired_all).unwrap_or_default();
         for (i, j) in jobs.iter().enumerate() {
-            if !seen.insert(j.id.as_str()) {
+            if !seen.insert(&j.id) {
                 self.logf(&format!(
                     "scheduler: duplicate job ID {}: later entry ignored",
                     go::quote(&j.id)
@@ -429,13 +462,13 @@ impl Scheduler {
                 continue;
             }
             let mut t = self.history.as_ref().and_then(|h| h(&j.id));
-            if let Some(&lf) = prev_last.get(j.id.as_str())
+            if let Some(&lf) = prev_last.get(&*j.id)
                 && t.is_none_or(|t| lf > t)
             {
                 t = Some(lf);
             }
             if let Some(t) = t {
-                last.insert(j.id.clone(), t);
+                last.insert(&j.id, t);
             }
         }
         let mut p = Planner::new(plan, now, &|id| last.get(id).copied());
@@ -506,5 +539,7 @@ impl Scheduler {
     }
 }
 
+#[cfg(test)]
+mod soak_tests;
 #[cfg(test)]
 mod tests;

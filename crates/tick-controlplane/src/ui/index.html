@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>tickd</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#jobs"><span class="logo" aria-hidden="true"></span>tickd</a>
+  <nav id="tabs" class="tabs" aria-label="Views" hidden>
+    <a href="#jobs" data-view="jobs">Jobs</a>
+    <a href="#alerts" data-view="alerts">Alerts <span id="alert-count" class="count" hidden></span></a>
+    <a href="#audit" data-view="audit">Audit log</a>
+  </nav>
+  <div id="actions" class="actions" hidden>
+    <span id="updated" class="muted small" aria-live="polite"></span>
+    <button id="refresh" type="button">Refresh</button>
+    <button id="signout" type="button" class="ghost">Sign out</button>
+  </div>
+</header>
+
+<main id="main">
+  <section id="login" class="card login" hidden>
+    <h1>Sign in to tickd</h1>
+    <p class="muted">Paste the admin token (<code>TICKD_ADMIN_TOKEN</code>). It is kept in this tab's session storage only and sent as a bearer token to this server.</p>
+    <form id="login-form" autocomplete="off">
+      <label for="token">Admin token</label>
+      <input id="token" name="token" type="password" spellcheck="false" autocapitalize="off" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="login-error" class="error" role="alert"></p>
+  </section>
+
+  <div id="banner" class="banner" role="alert" hidden></div>
+
+  <section id="view-jobs" class="view" hidden>
+    <div id="summary" class="tiles"></div>
+    <div class="toolbar">
+      <input id="filter" type="search" placeholder="Filter by job, host, command or schedule" aria-label="Filter jobs">
+      <select id="status-filter" aria-label="Show">
+        <option value="all">All jobs</option>
+        <option value="problems">Problems only</option>
+        <option value="healthy">Healthy only</option>
+      </select>
+    </div>
+    <div id="hosts"></div>
+  </section>
+
+  <section id="view-job" class="view" hidden></section>
+
+  <section id="view-alerts" class="view" hidden>
+    <div class="toolbar">
+      <label class="check"><input id="show-resolved" type="checkbox"> Include resolved alerts</label>
+    </div>
+    <div id="alerts"></div>
+  </section>
+
+  <section id="view-audit" class="view" hidden>
+    <div class="toolbar">
+      <select id="audit-host" aria-label="Host"><option value="">All hosts</option></select>
+      <select id="audit-limit" aria-label="Entries">
+        <option value="100">Last 100</option>
+        <option value="500">Last 500</option>
+        <option value="1000">Last 1000</option>
+      </select>
+    </div>
+    <div id="audit"></div>
+  </section>
+</main>
+<noscript><p class="card">The tickd web UI needs JavaScript. The JSON API under /v1 works without it.</p></noscript>
+</body>
+</html>

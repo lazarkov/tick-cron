@@ -124,6 +124,11 @@ pub fn uplink_config(fs: &FlagSet, journal_path: &Path) -> Result<Option<UplinkC
     if server.trim().is_empty() {
         return Ok(None);
     }
+    if !plaintext_ok(&server) {
+        return Err(format!(
+            "--server {server}: plain http:// would send the host token unencrypted; use https:// (http:// is allowed only to localhost)"
+        ));
+    }
     let mut tok = fs.get_str("token").trim().to_string();
     let tf = fs.get_str("token-file");
     if !tf.is_empty() {
@@ -160,6 +165,24 @@ pub fn uplink_config(fs: &FlagSet, journal_path: &Path) -> Result<Option<UplinkC
         spool_dir,
         ..UplinkConfig::default()
     }))
+}
+
+/// Whether `url` is safe for a bearer token: https, or http to this machine only.
+pub fn plaintext_ok(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        return true; // https:// (or a URL the client rejects anyway)
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let name = if let Some(v6) = host.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The control-plane job ID for a local job name: unique across hosts.

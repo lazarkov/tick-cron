@@ -1,0 +1,23 @@
+#!/bin/sh
+# prerm for tick: on removal, stop tick's units (postrm disables them). Never starts cron.
+set -e
+
+case "$1" in
+remove | deconfigure)
+	if [ -d /run/systemd/system ]; then
+		if systemctl is-active --quiet tick.service 2>/dev/null; then
+			echo "tick: tick.service was running your crontabs and is being stopped." >&2
+			echo "tick: no cron daemon is running now; to go back to cron:" >&2
+			echo "tick:   systemctl enable --now cron" >&2
+		fi
+		deb-systemd-invoke stop tick.service tick-shadow.timer tick-shadow.service >/dev/null || true
+	fi
+	;;
+upgrade | failed-upgrade) ;;
+*)
+	echo "prerm called with unknown argument '$1'" >&2
+	exit 1
+	;;
+esac
+
+exit 0

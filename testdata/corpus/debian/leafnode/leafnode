@@ -1,0 +1,3 @@
+# Cron entries for Leafnode.
+# Run /etc/news/leafnode/do-fetch-news every hour.
+8 * * * *  news if [ -x /etc/news/leafnode/do-fetch-news ]; then /etc/news/leafnode/do-fetch-news; fi

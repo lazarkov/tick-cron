@@ -1,0 +1,6 @@
+#!/bin/sh -ue
+[ -d /run/systemd/system ] && exit 0
+[ -x /usr/sbin/chkrootkit-daily ] || exit 0
+[ -x /usr/sbin/chkrootkit ] || exit 0
+
+/usr/sbin/chkrootkit-daily

@@ -1,0 +1,4 @@
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+@reboot   bind  test -x /usr/sbin/ldap2bind && /usr/sbin/ldap2bind
+@hourly   bind  test -x /usr/sbin/ldap2bind && /usr/sbin/ldap2bind

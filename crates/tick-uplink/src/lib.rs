@@ -25,6 +25,7 @@ use tick_api::{JobSpec, RunEvent};
 use tokio::sync::Notify;
 
 mod blocking;
+pub mod helper;
 pub use blocking::BlockingClient;
 pub use tokio_util::sync::CancellationToken;
 
@@ -42,6 +43,8 @@ pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(1);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 const INVENTORY_FILE: &str = "inventory.json";
+/// The largest spool file (inventory or batch of runs) ever read back.
+const MAX_SPOOL_FILE: u64 = 64 << 20;
 const RUNS_PREFIX: &str = "runs-";
 const RUNS_SUFFIX: &str = ".jsonl";
 
@@ -396,6 +399,7 @@ impl Client {
             match read_spool(&f) {
                 Ok((evs, _)) => n += evs.len(),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {} // drained or dropped meanwhile
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {} // dropped by the next drain
                 Err(e) => return Err(spool_err(e)),
             }
         }
@@ -440,7 +444,7 @@ impl Client {
         let files = self.spool_files()?;
         let sizes: Vec<u64> = files
             .iter()
-            .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+            .map(|f| fs::symlink_metadata(f).map(|m| m.len()).unwrap_or(0))
             .collect();
         let mut total: u64 = sizes.iter().sum();
         // Never drop the newest file.
@@ -471,7 +475,14 @@ impl Client {
     async fn drain(&self, cancel: &CancellationToken) -> Result<(), Error> {
         let c = &self.inner;
         let inv = c.spool_dir.join(INVENTORY_FILE);
-        if let Ok(b) = fs::read(&inv) {
+        let spooled = read_spool_file(&inv);
+        if let Err(e) = &spooled
+            && e.kind() == io::ErrorKind::InvalidData
+        {
+            tracing::error!(err = %e, "uplink: unusable spooled inventory; dropped");
+            let _ = fs::remove_file(&inv);
+        }
+        if let Ok(b) = spooled {
             match serde_json::from_slice::<Vec<JobSpec>>(&b) {
                 Err(e) => {
                     tracing::error!(err = %e, "uplink: corrupt spooled inventory; dropped");
@@ -492,6 +503,15 @@ impl Client {
             let (evs, bad) = match read_spool(&path) {
                 Ok(v) => v,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // dropped by the cap meanwhile
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    let file = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    tracing::error!(file, err = %e, "uplink: unusable spool file; dropped");
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
                 Err(e) => return Err(spool_err(e)),
             };
             if bad > 0 {
@@ -661,9 +681,53 @@ fn encode_jsonl(evs: &[RunEvent]) -> Result<Vec<u8>, Error> {
     Ok(b)
 }
 
+/// Reads a spool file the way a process that may run as root must read a directory another
+/// account may have written to: never through a symlink, only a regular file with one link (a
+/// FIFO would block, a device or a hard link to some other file could feed anything), and at
+/// most [`MAX_SPOOL_FILE`] bytes. Those refusals are `InvalidData` (the file is dropped).
+fn read_spool_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let invalid = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {why}", path.display()),
+        )
+    };
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut o,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    );
+    let f = match o.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(invalid("a symbolic link")),
+        Err(e) => return Err(e),
+    };
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&md) != 1 {
+        return Err(invalid("has other links"));
+    }
+    if md.len() > MAX_SPOOL_FILE {
+        return Err(invalid("too large"));
+    }
+    let mut b = Vec::new();
+    f.take(MAX_SPOOL_FILE + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > MAX_SPOOL_FILE {
+        return Err(invalid("too large"));
+    }
+    Ok(b)
+}
+
 /// Parses a JSONL spool file, skipping (and counting) corrupt lines.
 fn read_spool(path: &Path) -> io::Result<(Vec<RunEvent>, usize)> {
-    let data = fs::read(path)?;
+    let data = read_spool_file(path)?;
     let (mut out, mut bad) = (Vec::new(), 0);
     for line in data.split(|b| *b == b'\n') {
         let line = line.trim_ascii();

@@ -336,24 +336,15 @@ fn end_to_end_with_tickd() {
     assert_eq!(cp.alerts_of("web1:bad"), [Failed, Missed]);
     eventually("missed webhook", || cp.hooks_for("web1:hourly").len() == 1);
 
-    // The agent comes back at 11:59:30. The 11:55 fire is within the scheduler's 5m jump
-    // threshold, so it runs late right away (catch-up is off, so the older fire times are not
-    // run). Those successes resolve their jobs' alerts.
+    // The agent comes back at 11:59:30. Like cron, it does not replay the fire times it was
+    // down for (catch-up is off), so the missed alerts stay open until the next real run.
     clock.set(utc(2026, 3, 2, 11, 59, 30));
     a.start(None);
-    let late = utc(2026, 3, 2, 11, 55, 0);
-    for id in ["ok", "bad", "assert-bad", "locked"] {
-        eventually(&format!("late run of {id}"), || {
-            cp.last_final(&format!("web1:{id}"))
-                .is_some_and(|r| r.scheduled == Some(late))
-        });
-    }
-    eventually("late successes resolve", || {
-        cp.alerts_of("web1:ok").is_empty() && cp.alerts_of("web1:locked").is_empty()
-    });
+    eventually("missed fire times logged", || a.log().contains("missed"));
+    assert_eq!(cp.alerts_of("web1:ok"), [Missed]);
     assert_eq!(cp.alerts_of("web1:hourly"), [Missed]);
 
-    // 12:00: the hourly job succeeds and its missed alert resolves; bad keeps failing.
+    // 12:00: the jobs succeed and their missed alerts resolve; bad keeps failing.
     let noon = utc(2026, 3, 2, 12, 0, 0);
     a.fire(noon);
     eventually("hourly success", || {
@@ -364,7 +355,11 @@ fn end_to_end_with_tickd() {
         cp.last_final("web1:bad")
             .is_some_and(|r| r.status == RunStatus::Failed && r.scheduled == Some(noon))
     });
-    eventually("hourly resolved", || cp.alerts_of("web1:hourly").is_empty());
+    eventually("successes resolve", || {
+        cp.alerts_of("web1:hourly").is_empty()
+            && cp.alerts_of("web1:ok").is_empty()
+            && cp.alerts_of("web1:locked").is_empty()
+    });
     assert_eq!(cp.alerts_of("web1:bad"), [Failed, Missed]);
     eventually("resolved webhook", || {
         cp.hooks_for("web1:hourly").len() == 2
@@ -383,8 +378,23 @@ fn end_to_end_with_tickd() {
         cp.seen.lock().unwrap().inventory
     );
     // Delivery is at least once: a batch in flight when the agent stops is spooled and sent
-    // again on the final flush, and tickd upserts by run ID. ok ran at 10:05, 11:55 and 12:00.
-    assert_eq!(cp.store.runs("web1:ok", None, 100).unwrap().len(), 3);
+    // again on the final flush, and tickd upserts by run ID. ok ran at 10:05 and 12:00; the
+    // 11:55 fire time, while the agent was down, is recorded as missed (skipped), not run.
+    let ok_runs: Vec<_> = cp
+        .store
+        .runs("web1:ok", None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.scheduled.unwrap().to_string(), r.status))
+        .collect();
+    assert_eq!(
+        ok_runs,
+        [
+            ("2026-03-02T12:00:00Z".to_string(), RunStatus::Succeeded),
+            ("2026-03-02T11:55:00Z".to_string(), RunStatus::Skipped),
+            ("2026-03-02T10:05:00Z".to_string(), RunStatus::Succeeded),
+        ]
+    );
 }
 
 #[test]

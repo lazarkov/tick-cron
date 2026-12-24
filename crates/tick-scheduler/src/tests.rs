@@ -279,6 +279,38 @@ fn test_planner_history_across_restart() {
 }
 
 #[test]
+fn restart_does_not_replay_recent_minutes() {
+    // Last run 10:00; the agent was down until 10:03:30. Cron would run nothing for
+    // 10:01-10:03; neither does tick: they are reported missed (and run once with catch-up).
+    let last = |id: &str| (id == "m").then(|| ts("2026-12-03T10:00:00Z"));
+    let start = ts("2026-12-03T10:03:30Z");
+    let mut p = Planner::new(vec![pj("m", every(minute()), false)], start, &last);
+    let (due, missed) = p.step(start);
+    assert!(due.is_empty(), "replayed: {:?}", times(&due));
+    assert!(
+        missed.len() == 1
+            && missed[0].count == 3
+            && !missed[0].caught_up
+            && missed[0].first == ts("2026-12-03T10:01:00Z")
+            && missed[0].last == ts("2026-12-03T10:03:00Z"),
+        "{missed:?}"
+    );
+    // The next minute runs normally.
+    let (due, _) = p.step(ts("2026-12-03T10:04:00Z"));
+    assert_eq!(times(&due), vec!["m@10:04:00"]);
+
+    let mut p = Planner::new(vec![pj("m", every(minute()), true)], start, &last);
+    let (due, _) = p.step(start);
+    assert_eq!(times(&due), vec!["m@10:03:00+catchup"], "one catch-up run");
+
+    // Started within the fire second: that minute still runs on time.
+    let start = ts("2026-12-03T10:01:00.3Z");
+    let mut p = Planner::new(vec![pj("m", every(minute()), false)], start, &last);
+    let (due, _) = p.step(start);
+    assert_eq!(times(&due), vec!["m@10:01:00"]);
+}
+
+#[test]
 fn test_planner_never_and_nil() {
     let mut p = Planner::new(
         vec![pj("n", Some(Arc::new(Never)), false), pj("r", None, false)],

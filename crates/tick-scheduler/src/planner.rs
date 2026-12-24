@@ -69,6 +69,9 @@ pub struct Planner {
     pub max_burst: usize,
     jobs: Vec<JobState>,
     last: Timestamp,
+    /// Fire times at or before this (the agent was not running then) are missed, never run on
+    /// time, however recent: like cron, a restart does not replay the minutes it was down.
+    started: Timestamp,
 }
 
 fn nanos(d: Duration) -> i64 {
@@ -78,7 +81,8 @@ fn nanos(d: Duration) -> i64 {
 impl Planner {
     /// Prepares `jobs` at time `now`. `last` gives the latest fire time already run per job (from
     /// the journal). A job with a last time resumes right after it, so a restart neither
-    /// double-fires nor silently forgets what ran while the agent was down.
+    /// double-fires nor silently forgets what ran while the agent was down: the fire times it
+    /// missed are reported, and run once only with catch-up on.
     pub fn new(
         jobs: Vec<PlanJob>,
         now: Timestamp,
@@ -90,6 +94,8 @@ impl Planner {
             max_burst: 0,
             jobs: Vec::with_capacity(jobs.len()),
             last: now,
+            // Include a fire time within the current second (agent started at hh:mm:00.3).
+            started: go::add_nanos(go::truncate(now, go::SECOND), -1),
         };
         for job in jobs {
             let mut st = JobState {
@@ -105,11 +111,7 @@ impl Planner {
                         st.last_fired = Some(lf);
                         st.next = s.next(lf);
                     }
-                    _ => {
-                        // Include a fire time within the current second (agent started at hh:mm:00.3).
-                        let from = go::add_nanos(go::truncate(now, go::SECOND), -1);
-                        st.next = s.next(from);
-                    }
+                    _ => st.next = s.next(p.started),
                 }
             }
             p.jobs.push(st);
@@ -144,6 +146,8 @@ impl Planner {
     /// Advances to `now` and returns the fires to dispatch and the misses to record.
     pub fn step(&mut self, now: Timestamp) -> (Vec<Due>, Vec<Missed>) {
         if go::nanos_between(now, self.last) > self.backward_reset() {
+            // The clock was wrong when the agent started: its start time means nothing now.
+            self.started = self.started.min(now);
             for j in &mut self.jobs {
                 j.last_fired = None;
                 if let Some(s) = &j.job.schedule {
@@ -183,7 +187,7 @@ impl Planner {
                     f = s.next(now);
                     break;
                 }
-                if go::nanos_between(fire, now) <= threshold {
+                if fire > self.started && go::nanos_between(fire, now) <= threshold {
                     on_time.push(fire);
                 } else {
                     if m.count == 0 {

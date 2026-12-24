@@ -1577,23 +1577,22 @@ fn end_to_end() {
     }
     assert!(a.log().contains("bad: failed: "), "{}", a.log());
 
-    // The agent goes down and comes back at 11:59:30. The 11:55 fire is within the scheduler's
-    // 5m jump threshold, so it runs late right away (catch-up is off, so older fire times are
-    // not run).
+    // The agent goes down and comes back at 11:59:30. Like cron, it does not replay the fire
+    // times it was down for, however recent (catch-up is off): 11:55 is reported missed.
     a.stop();
     clock.set(utc(2026, 3, 2, 11, 59, 30));
     a.start(None);
     let late = utc(2026, 3, 2, 11, 55, 0);
     for id in ["ok", "bad", "assert-bad", "locked"] {
-        eventually(&format!("late run of {id}"), || {
-            cp.last_final(&format!("web1:{id}"))
-                .is_some_and(|r| r.scheduled == Some(late))
+        eventually(&format!("missed record of {id}"), || {
+            cp.last_final(&format!("web1:{id}")).is_some_and(|r| {
+                r.scheduled == Some(late)
+                    && r.status == RunStatus::Skipped
+                    && r.reason.starts_with("missed ")
+            })
         });
     }
-    assert_eq!(
-        cp.last_final("web1:locked").unwrap().status,
-        RunStatus::Succeeded
-    );
+    assert!(a.log().contains("(catch-up off)"), "{}", a.log());
     assert!(cp.last_final("web1:hourly").is_none());
 
     // 12:00: the hourly job succeeds; bad keeps failing.
@@ -1610,7 +1609,7 @@ fn end_to_end() {
     a.stop();
     let st = cp.st();
     assert!(st.delivered.values().all(|n| *n == 1), "{:?}", st.delivered);
-    // ok ran at 10:05, 11:55 and 12:00.
+    // ok ran at 10:05 and 12:00; 11:55, while the agent was down, is only recorded as missed.
     drop(st);
     assert_eq!(cp.runs_of("web1:ok").len(), 3);
 }

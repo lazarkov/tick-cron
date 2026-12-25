@@ -60,14 +60,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { deb: amd64, rpm: x86_64 }
-          - { deb: arm64, rpm: aarch64 } # cross-compiled; probes run under QEMU
-    runs-on: ubuntu-24.04
+          - { deb: amd64, rpm: x86_64, runner: ubuntu-24.04 }
+          - { deb: arm64, rpm: aarch64, runner: ubuntu-24.04-arm } # native: no cross-compiling
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
       - name: Debian packages
         run: DEB_ARCH=${{ matrix.deb }} OUT=$PWD/dist MAINTAINER="${{ vars.TICK_MAINTAINER || 'Tick maintainers <packages@tick.invalid>' }}" scripts/build-deb.sh
       - name: RPM packages

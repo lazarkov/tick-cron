@@ -110,8 +110,11 @@ if [[ $cross == yes ]]; then
 	triple=$arch-unknown-linux-gnu
 	echo "build-rpm: cross-compiling $native -> $arch ($triple)"
 	sys=$work/sysroot
-	mkdir -p "$work/rpms" "$sys/usr/lib64"
-	ln -s usr/lib64 "$sys/lib64" # usrmerge: libc.so's linker script names /lib64/...
+	mkdir -p "$work/rpms" "$sys/usr/lib64" "$sys/usr/lib"
+	# usrmerge: libc.so's linker script names /lib64/libc.so.6 and, on aarch64, the loader
+	# as /lib/ld-linux-aarch64.so.1 (which glibc installs as /usr/lib/ld-linux-aarch64.so.1).
+	ln -s usr/lib64 "$sys/lib64"
+	ln -s usr/lib "$sys/lib"
 	sysrpms=(glibc glibc-devel kernel-headers libxcrypt libxcrypt-devel libgcc gcc)
 	[[ $arch == x86_64 ]] && sysrpms+=(glibc-headers) # a separate package on x86_64 only
 	[[ $pam == yes ]] && sysrpms+=(pam pam-devel)

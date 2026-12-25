@@ -1,9 +1,41 @@
-# Internal planning material (market, competitors, kill switch, business). Never commit.
+# Private working notes; never committed.
 planning/
+
+# Build output (also holds release.sh's site and its throwaway test key, target/tick-test-signing.key)
+target/
+dist/
+site/
+
+# Secrets: signing keys, passphrases, tokens, env files. A real signing key lives offline or in
+# the repository's TICK_SIGNING_KEY secret, never in the tree.
+*.key
+*.pem
+*.p12
+*.pfx
+*-signing*.asc
+*private*.asc
+*.passphrase
+*.token
+token
+secret
+.env
+.env.*
+!.env.example
+
+# Local databases and run journals (job output can be sensitive)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Coverage and profiling output
+*.profraw
+*.profdata
+lcov.info
 
 # OS / editors
 .DS_Store
 .idea/
 .vscode/
 *.swp
-target/

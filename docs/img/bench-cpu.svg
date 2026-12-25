@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="210" viewBox="0 0 760 210" role="img" aria-labelledby="title desc">
+<title id="title">CPU time: Tick vs cron</title>
+<desc id="desc">1,000 jobs due at once: cron 2.4 s, Tick 1.44 s; Heavy job output: cron 0.78 s, Tick 0.7 s</desc>
+<style>
+  .t { font: 600 16px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #1f2328; }
+  .s { font: 400 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #59636e; }
+  .l { font: 400 13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #1f2328; }
+  .v { font: 600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #1f2328; }
+  .k { font: 400 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #59636e; }
+  .grid { stroke: #d1d9e0; stroke-width: 1; }
+  .tick { fill: #257de0; }
+  .cron { fill: #f47230; }
+  @media (prefers-color-scheme: dark) {
+    .t, .l, .v { fill: #f0f6fc; }
+    .s, .k { fill: #9198a1; }
+    .grid { stroke: #3d444d; }
+    .tick { fill: #338ced; }
+    .cron { fill: #e76624; }
+  }
+</style>
+<text class="t" x="0" y="20">CPU time</text>
+<text class="s" x="0" y="39">seconds, lower is better</text>
+<rect class="tick" x="610" y="10" width="12" height="12" rx="2"/>
+<text class="k" x="628" y="20">Tick</text>
+<rect class="cron" x="680" y="10" width="12" height="12" rx="2"/>
+<text class="k" x="698" y="20">cron</text>
+<line class="grid" x1="196.0" y1="66" x2="196.0" y2="184"/>
+<text class="k" x="196.0" y="202" text-anchor="middle">0</text>
+<line class="grid" x1="360.7" y1="66" x2="360.7" y2="184"/>
+<text class="k" x="360.7" y="202" text-anchor="middle">1</text>
+<line class="grid" x1="525.3" y1="66" x2="525.3" y2="184"/>
+<text class="k" x="525.3" y="202" text-anchor="middle">2</text>
+<line class="grid" x1="690.0" y1="66" x2="690.0" y2="184"/>
+<text class="k" x="690.0" y="202" text-anchor="middle">3</text>
+<text class="l" x="184" y="97.0" text-anchor="end">1,000 jobs due at once</text>
+<path class="tick" d="M196.0,74.0 h233.1 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-233.1 z"/>
+<text class="v" x="439.1" y="87.0">1.44 s</text>
+<path class="cron" d="M196.0,94.0 h391.2 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-391.2 z"/>
+<text class="v" x="597.2" y="107.0">2.4 s</text>
+<text class="l" x="184" y="161.0" text-anchor="end">Heavy job output</text>
+<path class="tick" d="M196.0,138.0 h110.4 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-110.4 z"/>
+<text class="v" x="316.4" y="151.0">0.7 s</text>
+<path class="cron" d="M196.0,158.0 h124.6 a4,4 0 0 1 4,4 v10.0 a4,4 0 0 1 -4,4 h-124.6 z"/>
+<text class="v" x="330.6" y="171.0">0.78 s</text>
+</svg>

@@ -1,108 +1,197 @@
 # Tick
 
-A crontab-compatible cron with the reliability layer cron never had: retries, timeouts, overlap locks, captured output, a local run journal, "works in my shell but not in cron" diagnosis, output assertions, and alerts when a job fails, runs late, or doesn't run.
+Tick is a cron daemon written in Rust. It runs standard crontabs (`/etc/crontab`, `/etc/cron.d`, the user spool) with cron's semantics, and adds a run journal, retries, timeouts, overlap locks, output checks and alerting. An optional control plane, `tickd`, collects runs from many hosts.
 
-Keep your crontab. Tick reads it unchanged. Tick-specific settings live in comments, so the same file still works under plain cron:
+Per-job settings go in a comment, so a crontab stays valid for cron:
 
 ```
 # tick: name=nightly-db retries=3 timeout=2h expect.file=/backups/db-*.sql.gz expect.newer=25h
 0 2 * * * /usr/local/bin/backup.sh
 ```
 
-## Why Tick
+## Performance
 
-- **Your crontab, unchanged.** The same expressions, `MAILTO`, `%` stdin, `@reboot` and `/etc/cron.d` rules as cron, the same trust checks on crontab files, PAM and SELinux contexts like cronie. Tick reads what cron reads, and you can move in stages: `tick shadow` only observes cron's logs (inventory and missed runs), exec mode wraps single jobs, replace mode takes over.
-- **Know when a job didn't run.** Every run is journaled with exit code, duration and output. `tick logs` and `tick status` answer "did last night's backup run, and what did it print?" without grepping syslog. Missed runs (downtime, clock jumps) are recorded and can catch up once.
-- **Reliability cron never had.** Per-job retries with backoff, timeouts that kill the whole job, overlap locks, output assertions (`expect.stdout~`, `expect.file`, `expect.newer`), and alerts through the control plane when a job fails, runs late or goes silent.
-- **"Works in my shell but not in cron", diagnosed.** `tick doctor` compares the environment a job gets under cron with the owner's login shell and points at what differs.
-- **Faster under load.** Tick supervises each run from a lightweight thread and starts root's jobs with `posix_spawn`, where cron keeps a forked copy of itself per running job, so bursts and long-running jobs cost far less (measured below).
-- **Built for shared hosts.** Users cannot starve each other or the daemon: per-user caps on concurrent runs, processes and journal space, a cgroup per run so timeouts kill everything, escaped terminal output, and job names a user cannot hijack. See the security paragraph under Commands.
-- **One static binary.** Rust, about 5 MB, SQLite bundled, no runtime dependencies.
+Debian's `cron` 3.0pl1 and Tick on the same Linux host (arm64, Docker, 4 CPUs each, no network), both running as root.
 
-### Performance against cron
+<p align="center"><img src="docs/img/bench-start.svg" alt="Time until the last job started: 1,000 jobs due at once, cron 2.3 s, Tick 0.41 s; 300 long-running jobs, cron 1.27 s, Tick 0.14 s" width="760"></p>
 
-Debian's `cron` 3.0pl1 and Tick on the same Linux host (arm64, Docker, 4 CPUs each, no network), both running as root:
+Cron forks a copy of itself for every job and keeps it until the job ends. Tick supervises each run from a thread of one process and starts root's jobs with `posix_spawn`, so many simultaneous or long-running jobs cost it far less.
+
+<p align="center"><img src="docs/img/bench-memory.svg" alt="Memory: 300 long-running jobs, cron 72.8 MB, Tick 10.3 MB; idle with 10 jobs, cron 0.67 MB, Tick 1.43 MB" width="760"></p>
+
+<p align="center"><img src="docs/img/bench-cpu.svg" alt="CPU time: 1,000 jobs due at once, cron 2.4 s, Tick 1.44 s; heavy job output, cron 0.78 s, Tick 0.7 s" width="760"></p>
 
 | | cron | Tick |
 |---|---|---|
-| 1,000 jobs due at once: last job started after | 2.30 s | **0.41 s** (5.6× sooner) |
-| 1,000 jobs due at once: CPU used | 2.4 s | **1.44 s** (40% less) |
-| 300 long-running jobs: memory | 72.8 MB | **10.3 MB** (7× less) |
-| 300 long-running jobs: last job started after | 1.27 s | **0.14 s** (9× sooner) |
-| Jobs with heavy output: CPU | 781 ms | **695 ms** |
+| 1,000 jobs due at once: last job started after | 2.30 s | **0.41 s** |
+| 1,000 jobs due at once: CPU used | 2.4 s | **1.44 s** |
+| 300 long-running jobs: memory | 72.8 MB | **10.3 MB** |
+| 300 long-running jobs: last job started after | 1.27 s | **0.14 s** |
+| Crontab edit takes effect after (worst case) | 60 s | **2 ms** |
+| Heavy job output: CPU | 781 ms | **695 ms** |
 | Idle: wake-ups per minute | 1 | 1 |
 | Idle: memory | **0.67 MB** | 1.43 MB |
 | 5,000-job crontab: startup | **8–10 ms** | 27–28 ms |
 
-cron stays smaller when idle and loads a huge crontab faster; Tick is ahead as soon as jobs run, and it keeps every run's record while doing so. Measured before the latest security round, which changed only the paths for other users' jobs and the planner after long downtime.
+Cron is smaller when idle and starts faster with a very large crontab. Tick journals every run in these tests; in the heavy-output test cron discarded the output, since no mail transfer agent was installed. Tick applies crontab edits through inotify; cron checks once a minute. The measurements were taken before the most recent security changes, which affect only other users' jobs and catch-up after long downtime.
 
-Status: pre-release (0.1). The agent and the control plane are written in Rust (a Cargo workspace in `crates/`); the original Go implementation has been retired. Linux and macOS.
+## Rust
+
+- **Memory-safe.** `unsafe` code is confined to four small, documented places: the fork-to-exec hooks that switch users and join cgroups, one allocator setting, and the optional PAM and SELinux bindings. Most crates forbid `unsafe` at compile time.
+- **One process, no runtime.** No garbage collector or interpreter. The release binary is about 5 MB with SQLite built in; it links only the C library (and libpam when built with PAM support).
+- **Tested in depth.** About 580 tests, including property-based tests of the schedule parser, every `/etc/cron.d` file shipped in Debian 12's main archive, simulated clock jumps and daylight-saving transitions, and root-only tests of privilege dropping and cgroups.
+
+## Features
+
+| | cron | Tick |
+|---|:-:|:-:|
+| Crontabs, `/etc/cron.d`, `MAILTO`, `@reboot`, `%` stdin | yes | yes |
+| Cron's ownership and permission checks on crontab files; PAM; SELinux contexts as in cronie | yes | yes |
+| Journal of every run: exit code, duration, output | – | yes |
+| Retries with backoff | – | yes |
+| Timeouts that end the whole job (for other users' jobs, including detached processes) | – | yes |
+| Overlap locks | – | yes |
+| Output checks: exit code, file present and recent, stdout pattern | – | yes |
+| Missed runs (downtime, clock jumps) recorded; optional catch-up | – | yes |
+| Alerts on failure, lateness and missing runs (with `tickd`) | – | yes |
+| Environment diagnosis for jobs that work in a shell but not under cron (`tick doctor`) | – | yes |
+| Crontab validation on demand, with fire times in words | – | yes |
+| Per-user limits on runs, processes and stored output | – | yes |
+| Runs from all hosts in one place (`tickd`, web UI) | – | yes |
+
+A failed job and its retries, as the journal records them:
+
+```
+$ tick logs --failed
+2026-12-25 02:09:47  nightly-db               failed     exit 2         7ms
+    exit status 2: pg_dump: connection refused (attempt 1 of 3, retrying in 1s)
+2026-12-25 02:09:48  nightly-db               failed     exit 2         6ms attempt 2
+    exit status 2: pg_dump: connection refused (attempt 2 of 3, retrying in 2s)
+2026-12-25 02:09:50  nightly-db               failed     exit 2         8ms attempt 3
+    exit status 2: pg_dump: connection refused (attempt 3 of 3)
+
+$ tick status
+JOB                SCHEDULE    LAST RUN               NEXT RUN               LAST FAILURE
+certbot-renew      0 3 * * *   12-25 02:09 succeeded  2026-12-25 03:00:00    -
+nightly-db         0 2 * * *   12-25 02:09 failed     2026-12-26 02:00:00    0s ago: exit status 2: pg_dump: connection refused (attempt 3 of 3)
+```
+
+## Security
+
+A cron daemon runs as root and executes code written by every user on the host. Tick treats those users, their jobs' output, and every host reporting to `tickd` as untrusted:
+
+- **Crontabs and privileges.** Crontab files get cron's ownership and permission checks. Each job switches to its user before it starts, with PAM and SELinux support as in cronie.
+- **Isolation between users.** Each user has limits on running jobs, processes and stored output. On Linux, each run of another user's job gets its own cgroup, so a timeout ends everything that run started.
+- **Network.** Reports are sent over HTTPS by a separate, unprivileged helper process. `tickd` confines each host's token to that host's own jobs.
+- **Releases.** Packages and repositories are signed.
+
+Five AI agents reviewed the code adversarially, each attacking one area, and every finding was fixed. This was not a third-party audit. The details, including the known limits, are in [docs/reference.md](docs/reference.md).
+
+Report vulnerabilities privately through this repository's Security tab, not in a public issue.
 
 ## Install
-Needs Rust 1.89 or newer.
-```
-cargo install --path crates/tick-cli     # the agent: tick
-cargo install --path crates/tick-uplink  # its control-plane helper: tick-uplink (only for --server)
-cargo install --path crates/tickd        # the control plane: tickd
-```
-or `cargo build --release` and copy `target/release/tick`, `tick-uplink` and `tickd`. SQLite is bundled; there are no runtime dependencies.
 
-Debian packages (`tick`, with the systemd units and a setgid `tick-crontab`; `tickd`): `scripts/build-deb.sh` (`DEB_ARCH=amd64` cross-builds from arm64); RPMs for RHEL 9, Rocky, Alma and Fedora: `scripts/build-rpm.sh` (there `tick-crontab` is not set-id, so non-root users keep cronie's crontab and root uses `tick-crontab -u`); container images in `packaging/docker/`. See [docs/install.md](docs/install.md), then [docs/migration.md](docs/migration.md) for moving from cron in stages (shadow, then exec, then replace) and [docs/rollback.md](docs/rollback.md) for going back at any stage.
+Status: pre-release (0.1). Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 and later) and macOS.
 
-On Linux `tick` is linked at a fixed address (non-PIE): about 256 KiB less private memory per agent, but the executable's own code is not address-randomized (its libraries, stack and heap still are). Build with `TICK_PIE=1` to keep a PIE.
+Signed apt and dnf repositories and an installer script come with the first release ([publishing a release](docs/install.md#publishing-a-release)). Until then, build from source with Rust 1.89 or newer:
+
+```
+cargo install --path crates/tick-cli     # tick: the agent and cron daemon
+cargo install --path crates/tick-uplink  # tick-uplink: reports to the control plane (only with --server)
+cargo install --path crates/tickd        # tickd: the control plane (optional)
+```
+
+Packages can be built with Docker alone: `scripts/build-deb.sh` (Debian, Ubuntu) or `scripts/build-rpm.sh` (RHEL, Rocky, Alma, Fedora). Images are in `packaging/docker/`. The packages install every service disabled, so installing Tick does not affect cron. See [docs/install.md](docs/install.md).
+
+## Replacing cron
+
+Tick reads the same files cron reads, in place, so the crontabs themselves do not change. Moving over is a few commands on each host, and every step can be undone with one command ([docs/rollback.md](docs/rollback.md)). Install Tick first (above): its services are installed disabled, and cron keeps running untouched until step 4.
+
+**1. Check that Tick reads your crontabs.** Nothing runs and nothing changes:
+
+```
+sudo tick validate /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*   # RHEL: /var/spool/cron/*
+sudo tick next /etc/crontab                                                # next fire times of each entry
+```
+
+Fix every error. A file that does not parse would not run under Tick.
+
+**2. Optionally, watch cron for a few days.** Shadow mode reads cron's own log lines and records what ran and what was missed. It executes nothing:
+
+```
+sudo tick shadow --since 7d                       # one report from the logs cron already wrote
+sudo systemctl enable --now tick-shadow.timer     # or keep a history, recorded hourly
+sudo tick logs --journal /var/lib/tick/shadow.db --since 7d
+```
+
+**3. Optionally, try Tick on single jobs first.** Put `tick exec` in front of a command. Cron still schedules the job; that job gains retries, a timeout, an overlap lock and a journal entry per run:
+
+```
+0 2 * * * /usr/bin/tick exec --job nightly-db --retries 2 --timeout 2h -- /usr/local/bin/backup.sh
+```
+
+Write the full path, because cron's `PATH` is only `/usr/bin:/bin`. A `%` still has to be escaped as `\%`, as under cron.
+
+**4. Switch the daemon.** Pick a minute when no long job is running or about to start:
+
+```
+sudo systemctl disable --now tick-shadow.timer
+sudo sh -c 'cat /proc/sys/kernel/random/boot_id > /var/lib/tick/reboot.id'   # cron already ran this boot's @reboot jobs
+sudo systemctl disable --now cron && sudo systemctl enable --now tick        # RHEL, Fedora: crond
+```
+
+Jobs cron had already started run to completion. `tick.service` conflicts with `cron`, `crond` and `cronie`, so the two daemons never run together; `disable` keeps cron from returning at the next boot.
+
+**5. Verify.**
+
+```
+systemctl status tick
+journalctl -u tick -f                          # Tick's own log: loads, reloads, warnings
+sudo tick status                               # last and next run of every job
+sudo tick logs --failed --output               # failed runs, with their output
+```
+
+Leave it through one full cycle of the schedules that matter: a day for hourly and daily jobs, a week for weekly ones.
+
+**One default differs from cron:** a run that would start while the previous run of the same job is still going is skipped. Add `lock=false` to the job's `# tick:` comment to allow overlapping runs, as cron does. Fire times missed while the daemon was down are not run later, as under cron, but Tick records them, and `catchup=true` runs a job once after downtime.
+
+Mail works as before: output goes to `MAILTO` through `/usr/sbin/sendmail` when an MTA is installed.
+
+**Going back:** `sudo systemctl disable --now tick && sudo systemctl enable --now cron` (RHEL: `crond`). Tick never modifies the crontabs. Any `# tick:` comments you added are ignored by cron, and `tick exec` lines from step 3 keep working under cron.
+
+Per-job settings can then move into those comments (`retries timeout lock catchup mail`, `expect.*` checks, `alert late ping` for `tickd`). Reporting to a control plane is two lines in `/etc/default/tick`. The full guide, with RHEL details and the control plane, is [docs/migration.md](docs/migration.md).
 
 ## Commands
+
 ```
-tick validate [--system|--user] [-q] [file…]   check crontabs; exit 1 on errors
-tick next [-n N] [--tz Zone] [--from TIME] <expr | crontab>
-tick run                                       run the crontabs as the cron daemon (replace mode)
-tick crontab [-u user] [-l|-r [-i]|-e|file|-]   crontab(1): install, list, edit, remove (validated)
-tick exec --job NAME -- CMD…                   wrap one command (keep crond, gain retries/logs)
-tick shadow                                    observe-only: inventory and missed runs from cron's logs
-tick doctor <job|cmd>                          "works in my shell, not in cron"
-tick logs [job] [--failed] [--since D]         runs recorded in the local journal
-tick status                                    last and next run of every job
-tickd [-listen ADDR] [-db PATH] …              the control plane (tickd -h for flags, TICKD_* env)
+tick validate [file…]               check crontabs before cron (or Tick) runs them
+tick next "*/15 9-17 * * mon-fri"   when a schedule fires, in plain words
+tick run                            the cron daemon (replace mode)
+tick crontab [-l|-e|-r|file]        crontab(1), validated with Tick's parser
+tick exec --job NAME -- CMD…        wrap one command: keep cron, gain retries and history
+tick shadow                         observe-only: inventory and missed runs from cron's logs
+tick doctor <job|cmd>               why it works in your shell but not in cron
+tick logs [job] [--failed]          runs recorded in the journal
+tick status                         last and next run of every job
+tickd                               the control plane: web UI, alerts, every host's runs
 ```
-For example:
+
 ```
 $ tick next "*/15 9-17 * * mon-fri" -n 3
-$ tick exec --job nightly-db -- /usr/local/bin/backup.sh
-$ tick logs nightly-db --failed
+*/15 9-17 * * mon-fri: every 15 minutes, during 9 through 17 on Monday through Friday
+2026-12-25 09:00:00 +01:00 CET Fri
+2026-12-25 09:15:00 +01:00 CET Fri
+2026-12-25 09:30:00 +01:00 CET Fri
+
+$ tick validate crontab
+crontab:3: error: invalid schedule: hour field "25": value 25 out of range 0-23
+crontab: user crontab, 2 entries, 1 error, 0 warnings
 ```
-The journal lives at `$TICK_JOURNAL`, else under `$XDG_STATE_HOME/tick/` (or `~/.local/state/tick/`); as root always in `/var/lib/tick/` (with the locks), never under `$HOME` or `$TMPDIR`.
 
-`tick` is also the `crontab` command: installed setgid `crontab` as `/usr/bin/crontab` (or `tick-crontab`), it behaves like Debian's crontab(1), honours `/etc/cron.allow` and `/etc/cron.deny`, and refuses to install a crontab Tick's parser rejects (`crontab -e` offers to re-edit). Run that way it does nothing but `crontab`.
-
-Like cron, `tick run` mails a job's output (stdout and stderr interleaved, in order) via `/usr/sbin/sendmail` (`--sendmail PATH` or `$TICK_SENDMAIL`; empty turns mail off; sent in the background so a slow MTA never delays a run; with no sendmail installed the output is discarded and logged once, as cron does) to `MAILTO` (default: the crontab's owner; `MAILTO=""` turns it off). The annotation `mail=failure` mails only failed runs, `mail=never` never. As root it applies cron's checks before running a crontab: spool files must belong to their user (or root, as cronie's crontab writes them) and be private, `/etc/cron.d` files must belong to root and not be group- or world-writable, no hard links, and `cron.d` names other than letters, digits, `-` and `_` (e.g. `job.disabled`) are ignored. Jobs run in their own process group (and their own session when tick has a terminal), as their user from their user's home. Before switching users it refuses expired accounts and passwords past their aging limits, as pam_unix's account check does (from /etc/shadow, no libpam needed). Built with `--features pam` (Linux-PAM, needs libpam0g-dev), each job also gets a full PAM `cron` session like cronie's: access and time rules, limits, loginuid, PAM environment. `expect.file` checks for another user's job run with that user's rights. As root, the tick-uplink helper runs as the `tick-uplink` system user when it exists. Built with `--features selinux` (the RPM default), each job runs in the SELinux context cronie would give it, after cronie's check of the crontab file's label (refused when enforcing, logged when permissive); the RPM runs tick.service in `crond_t` for this via a small policy module.
-
-One user cannot starve the others: each user other than root may have at most 512 runs in progress at once (`--max-jobs-per-user`; later runs are recorded as skipped), a run that cannot get a thread fails alone instead of stopping the daemon, and each user's runs keep at most 64 MiB of output in the journal (`--keep-mb-per-user`; their oldest runs go first, checked as runs are recorded). When two crontabs use the same job name, the system crontab's (then root's) job keeps it and the other is renamed, so a user cannot take over the history, lock or control-plane identity of root's job. `expect.stdout~` patterns are compiled once, with a 256 KiB size limit. `tick logs` and `tick status` print control characters in job names, reasons and output escaped (`\x1b`), so a job cannot drive the terminal of whoever reads them. `tick doctor --job` on another user's job runs that user's login shell in its own session, away from root's terminal, and kills whatever it leaves running. On Linux, when tick may manage its cgroup (the unit's `Delegate=yes`, or a writable `/sys/fs/cgroup` in a container), each run of another user's job starts in a cgroup of its own, so a timeout kills everything the run started, even processes that left its process group with `setsid`; and each user's jobs together have at most 4096 processes (`--max-procs-per-user`, the cgroup's `pids.max`, or `RLIMIT_NPROC` where the pids controller or cgroups are unavailable). tick logs at start which of these applies; `--no-cgroups` turns the cgroups off. Root's jobs run as under cron.
-
-`tick run` picks up crontab edits, and new files in `/etc/cron.d` and the spool directories, as they happen on Linux (inotify); elsewhere, and for `crontab -l`, it checks every `--reload` (1m). SIGHUP reloads at once.
-
-## Reporting to the control plane
-`tick run`, `tick exec` and `tick shadow --push` report to `tickd` when a server is set; without one they work locally only.
-```
-TICK_SERVER=https://tick.example.com TICK_TOKEN_FILE=/etc/tick/token tick run
-```
-Flags `--server --token --token-file --host --spool` (env `TICK_SERVER TICK_TOKEN TICK_TOKEN_FILE TICK_HOST TICK_SPOOL`). Prefer `--token-file`: a token in `TICK_TOKEN` can be read by every process running as the same uid, and `--token` by everyone (`ps`); for the container image see [docs/install.md](docs/install.md#tick-the-agent). Undelivered reports wait in a spool next to the journal and are sent when tickd is reachable again.
-
-The agent has no HTTP or TLS code: with a server set it starts the `tick-uplink` helper (`$TICK_UPLINK_BIN`, next to `tick`, then as root `/usr/lib/tick/tick-uplink`, otherwise `PATH`) and talks to it over a pipe; the token goes over that pipe, not in arguments or the environment. A helper that dies is started again.
-
-Plain `http://` servers are refused except on localhost, so the token is never sent in the clear. As root the helper is never looked up on `PATH`.
-
-tickd serves a web UI at `/` (paste the admin token once) and sends alerts to webhooks, Slack, email (`-smtp-host -smtp-port -smtp-tls -smtp-username -smtp-from -smtp-to`, password in `TICKD_SMTP_PASSWORD` or `-smtp-password-file`) and PagerDuty Events v2 (`TICKD_PAGERDUTY_ROUTING_KEY` or `-pagerduty-routing-key-file`); `-public-url` puts a link to the job in each alert. Routes: `alert=webhook|slack|email|pagerduty|none`, or named destinations defined only on the server (`-destinations FILE`, TOML: `[email.ops] to = [...]`, `[pagerduty.db-oncall] routing_key_file = ...`, `[webhook.audit]`, `[slack.dba] channel = "#dba"`; secrets by file or env reference only) used as `alert=email:ops,pagerduty:db-oncall,slack:dba` — a host token can never pick its own recipients, and an unknown name falls back to the default route with an audit entry. A literal Slack channel or user (`slack:#chan`, `slack:@user`) is accepted only in the operator's `-alert-default`; in a job's `alert=` it is rejected like an unknown name (define a `[slack.NAME]` instead). `-smtp-ca-file` trusts a private relay's CA. With `-public-url`, webhook payloads carry a `url` field and Slack messages a link.
-
-tickd treats every host token as untrusted:
-- **Namespaces.** A host token may only push job IDs and report runs for job IDs that start with `HOST:` (the agent's IDs always do), and cannot replace a run ID another host reported (409). Host names cannot contain `:`, `/`, whitespace or control characters. The admin token is not restricted.
-- **Tokens.** `POST /v1/hosts/HOST/token` revokes the host's previous tokens (rotate a leaked token by minting a new one); `?keep_old=true` keeps them for a staged rollout. `DELETE /v1/hosts/HOST/token` revokes every token of the host. Both are admin only and audited.
-- **Ping tokens.** `ping=` is a credential: at least 22 characters from `A-Z a-z 0-9 _ -` (make one with `openssl rand -hex 16`), unique across all jobs. A weak or taken token rejects the inventory push (400 / 409) with the reason; weak tokens stored by older versions no longer answer. After 20 unknown tokens a minute, a client address (IPv6: its /64) gets 429 for the rest of the minute (the address is the TCP peer: behind a reverse proxy all clients share one).
-- **Logs and audit.** Control characters in job names, IDs and annotations are escaped (`\n`, `\x1b`) in tickd's log and in audit messages.
-- **Limits.** `-header-timeout` (10s; also closes idle keep-alive connections), `-request-timeout` (60s, then 408), `-max-connections` (1024; more clients wait), `-max-connections-per-ip` (64 per client address, IPv6 per /64; further connections from it are closed at once, refusals logged once a minute per address; 0 = no limit). The address is the TCP peer and `X-Forwarded-For` is not trusted, so behind a reverse proxy this caps the proxy as a whole: raise it, or set 0 and limit per client at the proxy. Runs: `-max-runs-per-job` (1000, oldest deleted first; 0 = no limit), `-max-runs-per-host` (100000 across all of a host's jobs, i.e. job IDs `{host}:...`; past it the host's oldest runs are deleted down to 99% of the cap, never a job's newest run, other hosts untouched; 0 = no limit), `-run-retention` (2160h = 90 days, swept hourly, each job's newest run is kept; 0 = forever), and `-max-unregistered-jobs` (100): job IDs per host with runs but no inventory entry (`tick exec`, removed jobs); runs for further such IDs are ignored and counted as `ignored` in the response.
-
-Annotation keys: agent `name retries backoff timeout lock catchup mail`, control plane `alert late ping timeout`, assertions `expect.exit expect.file expect.newer expect.minsize expect.stdout~`. Other keys are kept and warned about.
+Per-job settings go in a `# tick:` comment above the line: `name retries backoff timeout lock catchup mail`, plus `alert late ping` for the control plane and `expect.exit expect.file expect.newer expect.minsize expect.stdout~` for output checks. Everything else, including the cron compatibility details, the multi-user safeguards and the control plane, is in [docs/reference.md](docs/reference.md).
 
 ## Development
+
 ```
 make test        # cargo test --workspace
 make lint        # cargo fmt --check + cargo clippy --all-targets -D warnings
@@ -110,7 +199,11 @@ make cover       # per-crate line coverage gate (85%, tick-cli/tickd 75%); needs
 make fuzz-short  # the property tests with 20000 cases each (FUZZ_CASES)
 make smoke       # release build, then the binaries on testdata/ and a temp journal
 ```
-`make cover` finds Homebrew's llvm; otherwise set `LLVM_COV` and `LLVM_PROFDATA` (or install rustup's `llvm-tools-preview`). The crontab corpus test reads `$TICK_CORPUS` (default `planning/corpus/crontab`) and skips without it. No test binds a fixed port or leaves a server running.
+
+`make cover` finds Homebrew's llvm; otherwise set `LLVM_COV` and `LLVM_PROFDATA` (or install rustup's `llvm-tools-preview`). The crontab corpus test reads `$TICK_CORPUS` and skips without it. No test binds a fixed port or leaves a server running.
+
+On Linux, `tick` is linked at a fixed address (non-PIE). That saves about 256 KiB of private memory per agent, but the executable's own code is not address-randomized; its libraries, stack and heap still are. Build with `TICK_PIE=1` to keep a PIE.
 
 ## License
+
 Apache-2.0

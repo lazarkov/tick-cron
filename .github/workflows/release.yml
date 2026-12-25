@@ -77,31 +77,30 @@ jobs:
 
   macos:
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    # One job for both targets: macOS arm64 runners are scarce, and Intel builds cross-compile.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p tick-cli -p tick-uplink -p tickd
-      - name: Tarball
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build and pack
         run: |
           v=$(awk '/^\[workspace.package\]/{p=1;next} /^\[/{p=0} p && $1=="version"{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)
-          n=tick-$v-${{ matrix.target }}
-          mkdir -p "dist/$n/bin"
-          cp target/${{ matrix.target }}/release/{tick,tick-uplink,tickd} "dist/$n/bin/"
-          cp README.md LICENSE "dist/$n/"
-          tar -C dist -czf "dist/$n.tar.gz" "$n"
-          # The arm runner can run its own build: a smoke check.
-          [ ${{ matrix.target }} != aarch64-apple-darwin ] || "dist/$n/bin/tick" next -n 1 '0 3 * * *'
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$t" -p tick-cli -p tick-uplink -p tickd
+            n=tick-$v-$t
+            mkdir -p "dist/$n/bin"
+            cp "target/$t/release/"{tick,tick-uplink,tickd} "dist/$n/bin/"
+            cp README.md LICENSE "dist/$n/"
+            tar -C dist -czf "dist/$n.tar.gz" "$n"
+          done
+          # The runner is Apple silicon: a smoke check of its own build.
+          "dist/tick-$v-aarch64-apple-darwin/bin/tick" next -n 1 '0 3 * * *'
+          file "dist/tick-$v-x86_64-apple-darwin/bin/tick" | grep -q x86_64
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.target }}
+          name: macos
           path: dist/*.tar.gz
           if-no-files-found: error
 

@@ -787,11 +787,10 @@ fn sources() {
     assert!(err.contains("crontab -l"), "{err}");
     // A fake crontab binary: "no crontab" is empty, other failures are errors.
     let bin = empty.path().join("crontab");
-    write(
+    write_script(
         &bin,
         "#!/bin/sh\necho \"no crontab for $USER\" >&2\nexit 1\n",
     );
-    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     assert_eq!(
         Source::new(CRONTAB_L, Kind::User).read(&t.app).unwrap(),
         Vec::<u8>::new()
@@ -1849,4 +1848,22 @@ fn a_user_cannot_rename_a_system_job_by_copying_its_name() {
         assert_eq!(id_of("backup"), "nightly-db", "{:?}", l.warnings);
         assert_ne!(id_of("true"), "nightly-db", "{:?}", l.warnings);
     }
+}
+
+/// Writes an executable test file through `cp`, so this process never holds it open for
+/// writing: another test thread's fork would inherit that descriptor until its exec, and
+/// running the file meanwhile fails with ETXTBSY ("text file busy").
+#[allow(dead_code)]
+fn write_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let src = path.with_extension("src");
+    std::fs::write(&src, body).unwrap();
+    let ok = std::process::Command::new("cp")
+        .arg(&src)
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "cp {} {}", src.display(), path.display());
+    std::fs::remove_file(&src).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

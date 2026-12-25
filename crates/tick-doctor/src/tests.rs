@@ -107,8 +107,19 @@ struct Fixture {
     cwd: String,
 }
 
+/// Writes an executable test script. Through `cp`, so this process never holds the script
+/// open for writing: a fork by another test thread would inherit that descriptor until its
+/// exec, and running the script meanwhile fails with ETXTBSY ("text file busy").
 fn script(path: &str, body: &str, mode: u32) {
-    fs::write(path, body).unwrap();
+    let src = format!("{path}.src");
+    fs::write(&src, body).unwrap();
+    let ok = std::process::Command::new("cp")
+        .arg(&src)
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "cp {src} {path}");
+    fs::remove_file(&src).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
@@ -615,9 +626,9 @@ fn another_users_shell_cannot_keep_roots_terminal_or_linger() {
     fs::set_permissions(d.path(), fs::Permissions::from_mode(0o777)).unwrap();
     let report = d.path().join("report");
     let shell = d.path().join("shell");
-    fs::write(
-        &shell,
-        format!(
+    script(
+        &shell.to_string_lossy(),
+        &format!(
             "#!/bin/sh\n\
              set -- $(cut -d')' -f2 /proc/$$/stat)\n\
              sleep 300 &\n\
@@ -626,9 +637,8 @@ fn another_users_shell_cannot_keep_roots_terminal_or_linger() {
              printf '\\n__TICK_ENV_BEGIN__\\nA=1\\n__TICK_ENV_END__\\n'\n",
             report.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let acct = tick_executor::Account {
         name: "nobody".into(),
         home: "/".into(),

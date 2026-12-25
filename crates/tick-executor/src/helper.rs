@@ -693,9 +693,21 @@ mod tests {
         cmd
     }
 
+    /// Whether `pid` is gone: no process, or (on Linux) a zombie, dead but not yet reaped by
+    /// whoever inherited it (on CI that is the runner, not this test).
     fn gone(pid: &str) -> bool {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(5) {
+            #[cfg(target_os = "linux")]
+            if std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| {
+                st.rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            }) {
+                return true;
+            }
             let alive = Command::new("kill")
                 .args(["-0", pid])
                 .stderr(Stdio::null())

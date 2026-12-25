@@ -80,8 +80,7 @@ impl Env {
     /// An editor script; `body` runs with the file to edit as `$1`.
     fn editor(&self, body: &str) {
         let p = self.dir.path().join("editor.sh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         self.t.setenv("VISUAL", &p.to_string_lossy());
     }
 
@@ -716,4 +715,22 @@ fn sigint_and_sigquit_are_ignored_while_the_editor_runs() {
     let g = EditorSignals::ignore();
     assert!(!EditorSignals::armed());
     drop(g);
+}
+
+/// Writes an executable test file through `cp`, so this process never holds it open for
+/// writing: another test thread's fork would inherit that descriptor until its exec, and
+/// running the file meanwhile fails with ETXTBSY ("text file busy").
+#[allow(dead_code)]
+fn write_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let src = path.with_extension("src");
+    std::fs::write(&src, body).unwrap();
+    let ok = std::process::Command::new("cp")
+        .arg(&src)
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "cp {} {}", src.display(), path.display());
+    std::fs::remove_file(&src).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

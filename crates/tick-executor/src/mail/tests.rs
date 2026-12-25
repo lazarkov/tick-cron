@@ -285,9 +285,7 @@ impl Fake {
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > {d}/argv\ncat > {d}/msg\nenv > {d}/env\n{then}\n"
         );
         let path = dir.path().join("sendmail");
-        std::fs::write(&path, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&path, &script);
         Fake { dir }
     }
 
@@ -633,4 +631,22 @@ fn e2e_shutdown_gives_up_after_its_grace() {
     // Let the fake finish so nothing is left running.
     std::fs::write(fake.dir.path().join("go"), "").unwrap();
     assert!(m.flush(Duration::from_secs(20)));
+}
+
+/// Writes an executable test file through `cp`, so this process never holds it open for
+/// writing: another test thread's fork would inherit that descriptor until its exec, and
+/// running the file meanwhile fails with ETXTBSY ("text file busy").
+#[allow(dead_code)]
+fn write_script(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let src = path.with_extension("src");
+    std::fs::write(&src, body).unwrap();
+    let ok = std::process::Command::new("cp")
+        .arg(&src)
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "cp {} {}", src.display(), path.display());
+    std::fs::remove_file(&src).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

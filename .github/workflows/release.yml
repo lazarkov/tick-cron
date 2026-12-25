@@ -123,11 +123,9 @@ jobs:
           TICK_SIGNING_PASSPHRASE: ${{ secrets.TICK_SIGNING_PASSPHRASE }}
           BASE_URL: ${{ vars.TICK_BASE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}
         run: |
-          umask 077
-          keys=$(mktemp -d)
+          keys=$(mktemp -d) # 0700: only the key files are private; the site must stay world-readable
           if [ -n "$TICK_SIGNING_KEY" ]; then
-            printf '%s\n' "$TICK_SIGNING_KEY" > "$keys/key.asc"
-            printf '%s' "$TICK_SIGNING_PASSPHRASE" > "$keys/pass"
+            (umask 077 && printf '%s\n' "$TICK_SIGNING_KEY" > "$keys/key.asc" && printf '%s' "$TICK_SIGNING_PASSPHRASE" > "$keys/pass")
             export GPG_KEY=$keys/key.asc GPG_PASSPHRASE_FILE=$keys/pass
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
@@ -137,6 +135,7 @@ jobs:
           fi
           PKGS=$PWD/dist OUT=$PWD/site MACOS=0 scripts/release.sh
           rm -rf "$keys"
+          chmod -R a+rX site
       - name: Install from the site (Debian 12, Ubuntu 24.04, Rocky 9)
         run: |
           for img in debian:bookworm ubuntu:24.04 rockylinux:9; do

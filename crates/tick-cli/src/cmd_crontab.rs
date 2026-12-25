@@ -711,11 +711,11 @@ pub fn write_spool_temp(
     owner: Option<(u32, Option<u32>)>,
 ) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
-    if let Some(f) = unnamed_temp(dir, body, owner)? {
-        if link_unnamed(&f, tmp).is_ok() {
-            return Ok(());
-        }
-        // Dropping the unlinked file frees it; write a named one instead.
+    // If linking fails, dropping the unlinked file frees it; a named one is written instead.
+    if let Some(f) = unnamed_temp(dir, body, owner)?
+        && link_unnamed(&f, tmp).is_ok()
+    {
+        return Ok(());
     }
     #[cfg(not(target_os = "linux"))]
     let _ = dir;

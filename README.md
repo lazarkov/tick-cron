@@ -91,9 +91,31 @@ Report vulnerabilities privately through this repository's Security tab, not in 
 
 ## Install
 
-Status: pre-release (0.1). Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 and later) and macOS.
+Version 0.1.0. Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 and later) on x86_64 and arm64, and macOS.
 
-Signed apt and dnf repositories and an installer script come with the first release ([publishing a release](docs/install.md#publishing-a-release)). Until then, build from source with Rust 1.89 or newer:
+```
+curl -fsSL https://lazarkov.github.io/tick-cron/install.sh | sh
+```
+
+The installer adds Tick's signed apt or dnf repository (Debian, Ubuntu, RHEL, Rocky, Alma, Fedora), so later versions arrive with `apt upgrade` or `dnf upgrade`. Elsewhere it installs the binaries in `/usr/local/bin`. It starts nothing and changes nothing about cron: see [Replacing cron](#replacing-cron). Add `--with-tickd` for the control plane, or `--dry-run` to see what it would do.
+
+Or add the repository by hand:
+
+```
+# Debian 12+, Ubuntu 22.04+
+sudo curl -fsSLo /usr/share/keyrings/tick-archive-keyring.gpg https://lazarkov.github.io/tick-cron/tick-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/tick-archive-keyring.gpg] https://lazarkov.github.io/tick-cron/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/tick.list
+sudo apt update && sudo apt install tick
+
+# RHEL, Rocky, Alma 9+, Fedora
+sudo curl -fsSLo /etc/yum.repos.d/tick.repo https://lazarkov.github.io/tick-cron/rpm/tick.repo
+sudo dnf install tick
+```
+
+Packages are signed with the key `6F2B B917 E6D3 849D 752C  407D BEFA 7719 CC6D C7D8` ([tick.asc](https://lazarkov.github.io/tick-cron/tick.asc)). The `.deb`, `.rpm` and tarball files, with signed checksums, are also on the [releases page](https://github.com/lazarkov/tick-cron/releases/latest).
+
+From source, with Rust 1.89 or newer:
 
 ```
 cargo install --locked --path crates/tick-cli     # tick: the agent and cron daemon
@@ -101,7 +123,7 @@ cargo install --locked --path crates/tick-uplink  # tick-uplink: reports to the 
 cargo install --locked --path crates/tickd        # tickd: the control plane (optional)
 ```
 
-Packages can be built with Docker alone: `scripts/build-deb.sh` (Debian, Ubuntu) or `scripts/build-rpm.sh` (RHEL, Rocky, Alma, Fedora). Images are in `packaging/docker/`. The packages install every service disabled, so installing Tick does not affect cron. See [docs/install.md](docs/install.md).
+Packages can also be built with Docker alone: `scripts/build-deb.sh` or `scripts/build-rpm.sh`. See [docs/install.md](docs/install.md).
 
 ## Replacing cron
 

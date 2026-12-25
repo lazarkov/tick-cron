@@ -154,7 +154,7 @@ tarball_install() {
 		as_root mkdir -p "$PREFIX/share/man/man1"
 		as_root cp "$tmp/$name/share/man/man1/"* "$PREFIX/share/man/man1/" 2>/dev/null || true
 	fi
-	say "installed in $PREFIX/bin"
+	if [ -n "$dry" ]; then say "would install in $PREFIX/bin"; else say "installed in $PREFIX/bin"; fi
 }
 
 glibc_ok() { # 2.34 or newer

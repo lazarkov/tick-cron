@@ -133,7 +133,6 @@ jobs:
           fi
           PKGS=$PWD/dist OUT=$PWD/site MACOS=0 scripts/release.sh
           rm -rf "$keys"
-          chmod -R a+rX site
       - name: Install from the site (Debian 12, Ubuntu 24.04, Rocky 9)
         run: |
           for img in debian:bookworm ubuntu:24.04 rockylinux:9; do

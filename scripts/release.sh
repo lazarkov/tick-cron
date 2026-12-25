@@ -237,5 +237,9 @@ sed -e "s|@BASE_URL@|$BASE_URL|g" -e "s|@VERSION@|$version|g" \
 	"$src/packaging/install.sh" > "$OUT/install.sh"
 chmod 644 "$OUT/install.sh"
 
+# The containers above write as root (on Linux hosts the files then belong to root): give the
+# site to the caller, readable by everyone, as a web server or `apt` (as _apt) reads it.
+docker run --rm -v "$OUT:/site" debian:bookworm sh -c "chown -R $(id -u):$(id -g) /site && chmod -R a+rX,go-w /site"
+
 echo "release: tick $version site in $OUT for $BASE_URL"
 (cd "$OUT" && find . -type f | sort | sed 's|^\./|  |')

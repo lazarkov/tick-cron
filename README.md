@@ -38,7 +38,7 @@ Cron is smaller when idle and starts faster with a very large crontab. Tick jour
 ## Rust
 
 - **Memory-safe.** `unsafe` code is confined to four small, documented places: the fork-to-exec hooks that switch users and join cgroups, one allocator setting, and the optional PAM and SELinux bindings. Most crates forbid `unsafe` at compile time.
-- **One process, no runtime.** No garbage collector or interpreter. The release binary is about 5 MB with SQLite built in; it links only the C library (and libpam when built with PAM support).
+- **One process, no runtime.** No garbage collector or interpreter. The release binary is about 5 MB with SQLite built in, and it links only standard system libraries: the C library, `libm` and `libgcc_s`, plus `libpam` when built with PAM support.
 - **Tested in depth.** About 580 tests, including property-based tests of the schedule parser, every `/etc/cron.d` file shipped in Debian 12's main archive, simulated clock jumps and daylight-saving transitions, and root-only tests of privilege dropping and cgroups.
 
 ## Features
@@ -96,9 +96,9 @@ Status: pre-release (0.1). Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 a
 Signed apt and dnf repositories and an installer script come with the first release ([publishing a release](docs/install.md#publishing-a-release)). Until then, build from source with Rust 1.89 or newer:
 
 ```
-cargo install --path crates/tick-cli     # tick: the agent and cron daemon
-cargo install --path crates/tick-uplink  # tick-uplink: reports to the control plane (only with --server)
-cargo install --path crates/tickd        # tickd: the control plane (optional)
+cargo install --locked --path crates/tick-cli     # tick: the agent and cron daemon
+cargo install --locked --path crates/tick-uplink  # tick-uplink: reports to the control plane (only with --server)
+cargo install --locked --path crates/tickd        # tickd: the control plane (optional)
 ```
 
 Packages can be built with Docker alone: `scripts/build-deb.sh` (Debian, Ubuntu) or `scripts/build-rpm.sh` (RHEL, Rocky, Alma, Fedora). Images are in `packaging/docker/`. The packages install every service disabled, so installing Tick does not affect cron. See [docs/install.md](docs/install.md).

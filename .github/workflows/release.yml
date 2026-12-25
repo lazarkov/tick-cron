@@ -1,0 +1,193 @@
+# Builds every release artifact: Debian and RPM packages (amd64/x86_64 and arm64/aarch64),
+# macOS tarballs (Apple silicon and Intel), and the signed release site from
+# scripts/release.sh (apt and dnf repositories, tarballs, SHA256SUMS, Homebrew formula,
+# install.sh).
+#
+#   push a tag v*        tests, packages, signed site; a GitHub Release with the files; the site
+#                        deployed to GitHub Pages if the repository variable TICK_PAGES is "true"
+#   Actions > Run        the same without the Release or the deploy (artifacts only)
+#
+# Repository settings it reads:
+#   secret   TICK_SIGNING_KEY        armored private RSA signing key (see docs/install.md).
+#                                    Without it the site is signed with a throwaway key and
+#                                    named "site-UNSIGNED-test", and nothing is released.
+#   secret   TICK_SIGNING_PASSPHRASE its passphrase, if it has one
+#   variable TICK_BASE_URL           the URL the site is served from (default: this
+#                                    repository's GitHub Pages URL)
+#   variable TICK_PAGES              "true": deploy the site to GitHub Pages on tags
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: make lint
+      - run: cargo test --workspace --locked
+      # As root, privileged: privilege drop, PAM-free account checks, job cgroups.
+      - name: Linux tests as root
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --privileged -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/tmp/t -w /src \
+            rust:1-bookworm cargo test --workspace --locked -q
+
+  linux:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { deb: amd64, rpm: x86_64 }
+          - { deb: arm64, rpm: aarch64 } # cross-compiled; probes run under QEMU
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Debian packages
+        run: DEB_ARCH=${{ matrix.deb }} OUT=$PWD/dist MAINTAINER="${{ vars.TICK_MAINTAINER || 'Tick maintainers <packages@tick.invalid>' }}" scripts/build-deb.sh
+      - name: RPM packages
+        run: RPM_ARCH=${{ matrix.rpm }} OUT=$PWD/dist PACKAGER="${{ vars.TICK_MAINTAINER || 'Tick maintainers <packages@tick.invalid>' }}" scripts/build-rpm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.deb }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p tick-cli -p tick-uplink -p tickd
+      - name: Tarball
+        run: |
+          v=$(awk '/^\[workspace.package\]/{p=1;next} /^\[/{p=0} p && $1=="version"{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)
+          n=tick-$v-${{ matrix.target }}
+          mkdir -p "dist/$n/bin"
+          cp target/${{ matrix.target }}/release/{tick,tick-uplink,tickd} "dist/$n/bin/"
+          cp README.md LICENSE "dist/$n/"
+          tar -C dist -czf "dist/$n.tar.gz" "$n"
+          # The arm runner can run its own build: a smoke check.
+          [ ${{ matrix.target }} != aarch64-apple-darwin ] || "dist/$n/bin/tick" next -n 1 '0 3 * * *'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  site:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    outputs:
+      signed: ${{ steps.site.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Build the site
+        id: site
+        env:
+          TICK_SIGNING_KEY: ${{ secrets.TICK_SIGNING_KEY }}
+          TICK_SIGNING_PASSPHRASE: ${{ secrets.TICK_SIGNING_PASSPHRASE }}
+          BASE_URL: ${{ vars.TICK_BASE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}
+        run: |
+          umask 077
+          keys=$(mktemp -d)
+          if [ -n "$TICK_SIGNING_KEY" ]; then
+            printf '%s\n' "$TICK_SIGNING_KEY" > "$keys/key.asc"
+            printf '%s' "$TICK_SIGNING_PASSPHRASE" > "$keys/pass"
+            export GPG_KEY=$keys/key.asc GPG_PASSPHRASE_FILE=$keys/pass
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::TICK_SIGNING_KEY is not set: signing with a throwaway test key"
+            export TEST_KEY=1
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          PKGS=$PWD/dist OUT=$PWD/site MACOS=0 scripts/release.sh
+          rm -rf "$keys"
+      - name: Install from the site (Debian 12, Ubuntu 24.04, Rocky 9)
+        run: |
+          for img in debian:bookworm ubuntu:24.04 rockylinux:9; do
+            docker run --rm -v "$PWD/site:/site:ro" -e TICK_BASE_URL=file:///site "$img" \
+              sh -ec 'sh /site/install.sh >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }; tick next -n 1 "0 3 * * *"'
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.site.outputs.signed == 'true' && 'site' || 'site-UNSIGNED-test' }}
+          path: site
+          if-no-files-found: error
+
+  publish:
+    needs: site
+    if: startsWith(github.ref, 'refs/tags/v') && needs.site.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Tick $v" --generate-notes \
+            "site/releases/v$v"/* site/apt/pool/main/t/*.deb site/rpm/el9/*/*.rpm site/install.sh site/tick.asc
+
+  pages:
+    needs: [site, publish]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.site.outputs.signed == 'true' && vars.TICK_PAGES == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

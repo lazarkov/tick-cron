@@ -11,6 +11,44 @@ Tick ships as three binaries:
 Installing any of them changes nothing about cron. Which cron jobs Tick sees, runs or only
 watches is decided later, step by step: see [migration.md](migration.md).
 
+## Publishing a release
+
+`scripts/release.sh` turns the built packages into one static site: a signed apt repository
+(amd64, arm64), a signed dnf repository (x86_64, aarch64; packages and metadata signed),
+release tarballs for Linux and macOS with a signed `SHA256SUMS`, a Homebrew formula, and
+`install.sh`. Any static host serves it unchanged (object storage behind a CDN, nginx,
+GitHub Pages); nothing in it runs on the server.
+
+```
+scripts/build-deb.sh && DEB_ARCH=amd64 scripts/build-deb.sh
+scripts/build-rpm.sh && RPM_ARCH=x86_64 scripts/build-rpm.sh
+BASE_URL=https://pkg.example.com/tick GPG_KEY=/secure/tick-signing.asc scripts/release.sh
+# upload target/site/ to that URL, e.g. rclone sync target/site/ remote:bucket/tick
+```
+
+The signing key is an RSA key kept offline; its public half is `tick.asc` on the site, and
+`install.sh` carries the key's SHA-256, so a host that serves another key cannot get a new
+install to trust it. Keep the key: every later release must be signed with the same one, or
+existing installs refuse the repository. `TEST_KEY=1` signs with a throwaway key for local
+tests (`BASE_URL=file:///site`, then mount the site at `/site` in a container).
+
+Users then install with `curl -fsSL https://pkg.example.com/tick/install.sh | sh`, or by hand:
+
+```
+# Debian 12+, Ubuntu 22.04+
+curl -fsSLo /usr/share/keyrings/tick-archive-keyring.gpg https://pkg.example.com/tick/tick-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/tick-archive-keyring.gpg] https://pkg.example.com/tick/apt stable main" \
+  > /etc/apt/sources.list.d/tick.list
+apt update && apt install tick
+# RHEL, Rocky, Alma 9+, Fedora
+curl -fsSLo /etc/yum.repos.d/tick.repo https://pkg.example.com/tick/rpm/tick.repo && dnf install tick
+```
+
+The installer picks apt or dnf from `/etc/os-release` and otherwise installs the tarball's
+binaries in `/usr/local/bin` (glibc 2.34 or newer, or macOS). It starts nothing and changes
+nothing about cron. For Homebrew, put `homebrew/tick.rb` in a tap repository
+(`homebrew-tick/Formula/tick.rb`).
+
 ## Debian and Ubuntu packages
 
 Two packages, built by `scripts/build-deb.sh`:

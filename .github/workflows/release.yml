@@ -34,11 +34,7 @@ env:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -49,7 +45,6 @@ jobs:
       - run: cargo test --workspace --locked
       # As root, privileged: privilege drop, PAM-free account checks, job cgroups.
       - name: Linux tests as root
-        if: runner.os == 'Linux'
         run: |
           docker run --rm --privileged -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/tmp/t -w /src \
             rust:1-bookworm cargo test --workspace --locked -q
@@ -76,14 +71,18 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: test
-    # One job for both targets: macOS arm64 runners are scarce, and Intel builds cross-compile.
+    # One job does the macOS tests and both builds: macOS arm64 runners are scarce (each run
+    # needs only one), and the Intel build cross-compiles.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: make lint
+      - run: cargo test --workspace --locked
       - name: Build and pack
         run: |
           v=$(awk '/^\[workspace.package\]/{p=1;next} /^\[/{p=0} p && $1=="version"{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)

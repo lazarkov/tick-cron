@@ -6,8 +6,10 @@
 //! Prefer `TICKD_ADMIN_TOKEN` over `-admin-token` so the token does not show up in `ps`.
 #![forbid(unsafe_code)]
 
+mod client;
 mod config;
 mod http;
+mod mcp;
 
 use config::{Config, ConfigError, parse_config};
 use std::collections::BTreeMap;
@@ -106,6 +108,7 @@ async fn serve(
     let store_for_retention: Arc<dyn Store> = store.clone();
     let mut sc = ServerConfig::new(store, engine.clone());
     sc.admin_token = cfg.admin_token.clone();
+    sc.read_token = cfg.read_token.clone();
     sc.max_body_bytes = cfg.max_body_bytes;
     sc.alert_router = Some(router.clone());
     sc.max_runs_per_job = cfg.max_runs_per_job;
@@ -388,10 +391,18 @@ async fn shutdown_signal() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `tickd jobs|runs|alerts|audit|mcp`: a client of a running tickd. Server flags all start
+    // with '-', so a bare word is always a command.
+    if let Some(cmd) = args
+        .first()
+        .filter(|a| client::COMMANDS.contains(&a.as_str()))
+    {
+        std::process::exit(client::main(cmd, &args[1..]));
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -416,5 +427,7 @@ fn main() {
     }
 }
 
+#[cfg(test)]
+mod client_tests;
 #[cfg(test)]
 mod tests;

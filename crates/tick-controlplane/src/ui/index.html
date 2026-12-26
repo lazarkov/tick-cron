@@ -28,9 +28,9 @@
 <main id="main">
   <section id="login" class="card login" hidden>
     <h1>Sign in to tickd</h1>
-    <p class="muted">Paste the admin token (<code>TICKD_ADMIN_TOKEN</code>). It is kept in this tab's session storage only and sent as a bearer token to this server.</p>
+    <p class="muted">Paste the admin token (<code>TICKD_ADMIN_TOKEN</code>) or the read-only token (<code>TICKD_READ_TOKEN</code>). It is kept in this tab's session storage only and sent as a bearer token to this server.</p>
     <form id="login-form" autocomplete="off">
-      <label for="token">Admin token</label>
+      <label for="token">Token</label>
       <input id="token" name="token" type="password" spellcheck="false" autocapitalize="off" required>
       <button type="submit">Sign in</button>
     </form>

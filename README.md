@@ -58,8 +58,8 @@ Cron is smaller when idle and starts faster with a very large crontab. Tick jour
 | Crontab validation on demand, with fire times in words | – | yes |
 | Per-user limits on runs, processes and stored output | – | yes |
 | Runs from all hosts in one place (`tickd`, web UI) | – | yes |
-
-`tickd` is the optional control plane: each host reports its jobs and runs to it, and it raises the alerts. [Try its web UI](https://lazarkov.github.io/tick-cron/demo/) with sample data from three hosts (a recording; no server behind it).
+| Jobs, runs and alerts from the terminal (`tickd jobs`, `tickd runs`) | – | yes |
+| Read-only access for AI assistants over MCP (`tickd mcp`) | – | yes |
 
 A failed job and its retries, as the journal records them:
 
@@ -77,6 +77,48 @@ JOB                SCHEDULE    LAST RUN               NEXT RUN               LAS
 certbot-renew      0 3 * * *   12-25 02:09 succeeded  2026-12-25 03:00:00    -
 nightly-db         0 2 * * *   12-25 02:09 failed     2026-12-26 02:00:00    0s ago: exit status 2: pg_dump: connection refused (attempt 3 of 3)
 ```
+
+## Control plane
+
+`tickd` is optional. Each host reports its jobs and runs to it over HTTPS, and it raises the alerts: on a failed run, a missed run, a late start or a run that takes too long, to Slack, email, PagerDuty or a webhook. The same data is available three ways.
+
+**Web UI.** Every host's jobs on one page, each job's run history with its output, alerts and an audit log of schedule changes. [Try it](https://lazarkov.github.io/tick-cron/demo/) with sample data from three hosts (a recording; no server behind it).
+
+**Terminal.** `tickd jobs`, `runs`, `alerts` and `audit` query a running tickd from any machine, and `--json` gives the raw data for scripts:
+
+```
+$ tickd jobs --host db-1
+HOST  JOB             SCHEDULE     LAST RUN           NEXT    OPEN ALERTS
+db-1  nightly-db      0 2 * * *    11h ago failed     in 12h  failed
+db-1  replica-lag     */2 * * * *  30s ago succeeded  in 1m   -
+db-1  vacuum-analyze  30 4 * * *   9h ago succeeded   in 14h  -
+
+1 of 3 jobs need attention (tickd jobs --problems)
+
+$ tickd runs nightly-db --limit 4 --output
+nightly-db on db-1  (0 2 * * *  /usr/local/bin/backup.sh)
+
+STARTED (UTC)        STATUS              EXIT  DURATION  DETAIL
+2026-12-26 02:03:09  failed (attempt 3)  2     3.0s      exit status 2
+2026-12-26 02:01:03  failed (attempt 2)  2     3.0s      exit status 2
+2026-12-26 02:00:00  failed              2     3.0s      exit status 2
+2026-12-25 02:00:00  succeeded           0     23m11s
+
+2026-12-26 02:03:09 stderr:
+  pg_dump: error: connection to server at "10.0.2.15", port 5432 failed: Connection refused
+...
+```
+
+**AI assistants.** `tickd mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop, Cursor and other MCP clients can answer questions such as "which cron jobs failed last night, and why?" or "what changed in db-1's crontab this week?" from tickd's data. Its tools (`list_jobs`, `get_job`, `list_runs`, `list_alerts`, `get_audit_log`) only read. In Claude Code:
+
+```
+claude mcp add tickd --env TICKD_URL=https://tickd.example.com \
+  --env TICKD_TOKEN_FILE=$HOME/.config/tickd/read.token -- tickd mcp
+```
+
+Other clients take the same command in their MCP settings: `"command": "tickd", "args": ["mcp"]` with those two variables in `"env"`.
+
+The terminal client and `tickd mcp` need only the read-only token (`tickd -read-token`, or `TICKD_READ_TOKEN`): it opens the queries and nothing else, so it cannot report runs, change jobs or manage tokens. They are new since 0.1.0; until the next release, build `tickd` from source (see [Install](#install)).
 
 ## Security
 
@@ -198,6 +240,8 @@ tick doctor <job|cmd>               why it works in your shell but not in cron
 tick logs [job] [--failed]          runs recorded in the journal
 tick status                         last and next run of every job
 tickd                               the control plane: web UI, alerts, every host's runs
+tickd jobs | runs JOB | alerts | audit   query a running tickd from the terminal
+tickd mcp                           the same queries for AI assistants (MCP, stdio)
 ```
 
 ```

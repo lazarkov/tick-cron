@@ -9,9 +9,13 @@
 //! | POST | `/v1/hosts/{host}/token[?keep_old=true]` (revokes the host's other tokens unless `keep_old`) | admin |
 //! | DELETE | `/v1/hosts/{host}/token` (revokes every token of the host) | admin |
 //! | POST | `/v1/ping/{token}[/start\|/fail]` | the ping token |
-//! | GET | `/v1/jobs`, `/v1/jobs/{id}/runs`, `/v1/alerts`, `/v1/audit` | admin |
-//! | GET | `/v1/destinations` (configured alert destinations, no secrets) | admin |
-//! | GET | `/v1/jobs/{id}/routes` (how the job's alerts are routed) | admin |
+//! | GET | `/v1/jobs`, `/v1/jobs/{id}/runs`, `/v1/alerts`, `/v1/audit` | admin or read |
+//! | GET | `/v1/destinations` (configured alert destinations, no secrets) | admin or read |
+//! | GET | `/v1/jobs/{id}/routes` (how the job's alerts are routed) | admin or read |
+//!
+//! The read token (`read_token`) opens only the GET queries: for dashboards, the `tickd`
+//! command-line client and AI assistants (`tickd mcp`). It cannot report runs, push jobs or
+//! mint and revoke tokens.
 //!
 //! An inventory push whose `alert=` annotation names an unknown or unconfigured destination
 //! is still accepted: the job's alerts fall back to the default route, the problem is written
@@ -97,6 +101,8 @@ pub struct ServerConfig {
     pub engine: Arc<Engine>,
     /// "" disables admin access.
     pub admin_token: String,
+    /// Read-only access to the GET queries; "" disables it.
+    pub read_token: String,
     pub max_body_bytes: usize,
     pub max_batch: usize,
     pub max_jobs: usize,
@@ -125,6 +131,7 @@ impl ServerConfig {
             store,
             engine,
             admin_token: String::new(),
+            read_token: String::new(),
             max_body_bytes: 0,
             max_batch: 0,
             max_jobs: 0,
@@ -380,8 +387,23 @@ async fn dispatch(State(s): State<Srv>, req: Request) -> Response {
                 }
                 Ok(Some(p)) => p,
             };
-            let admin_only = !matches!(route, RouteId::PostRuns | RouteId::PutJobs);
-            if admin_only && !p.admin {
+            let host_route = matches!(route, RouteId::PostRuns | RouteId::PutJobs);
+            let read_route = matches!(
+                route,
+                RouteId::Jobs
+                    | RouteId::Runs
+                    | RouteId::Alerts
+                    | RouteId::Audit
+                    | RouteId::Destinations
+                    | RouteId::Routes
+            );
+            if p.reader && !read_route {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "read-only token: this needs the admin token",
+                );
+            }
+            if !host_route && !p.admin && !p.reader {
                 return err(StatusCode::FORBIDDEN, "admin token required");
             }
             let res = match route {
@@ -494,6 +516,8 @@ async fn decode<T: serde::de::DeserializeOwned + Default>(r: Req<'_>) -> Result<
 /// The authenticated caller.
 struct Principal {
     admin: bool,
+    /// The read token: GET queries only.
+    reader: bool,
     host: String,
 }
 
@@ -501,6 +525,8 @@ impl Principal {
     fn actor(&self) -> String {
         if self.admin {
             "admin".into()
+        } else if self.reader {
+            "read".into()
         } else {
             format!("host:{}", self.host)
         }
@@ -530,12 +556,24 @@ fn authenticate(s: &ServerConfig, h: &HeaderMap) -> Result<Option<Principal>, St
     if !s.admin_token.is_empty() && ct_eq(tok.as_bytes(), s.admin_token.as_bytes()) {
         return Ok(Some(Principal {
             admin: true,
+            reader: false,
+            host: String::new(),
+        }));
+    }
+    if !s.read_token.is_empty() && ct_eq(tok.as_bytes(), s.read_token.as_bytes()) {
+        return Ok(Some(Principal {
+            admin: false,
+            reader: true,
             host: String::new(),
         }));
     }
     Ok(s.store
         .host_by_token_hash(&hash_token(&tok))?
-        .map(|host| Principal { admin: false, host }))
+        .map(|host| Principal {
+            admin: false,
+            reader: false,
+            host,
+        }))
 }
 
 /// Keeps the last `n` bytes (cut at a character boundary): the end of the output explains a failure.

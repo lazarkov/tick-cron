@@ -58,6 +58,7 @@ pub struct Config {
     pub listen: String,
     pub db: String,
     pub admin_token: String,
+    pub read_token: String,
     pub webhook_url: String,
     pub slack_url: String,
     pub slack_channel: String,
@@ -130,6 +131,12 @@ const FLAGS: &[Flag] = &[
         env: "TICKD_ADMIN_TOKEN",
         default: "",
         help: "admin bearer token; empty disables admin endpoints",
+    },
+    Flag {
+        name: "read-token",
+        env: "TICKD_READ_TOKEN",
+        default: "",
+        help: "read-only bearer token for the queries (web UI, tickd jobs, tickd mcp); it cannot report runs or manage tokens; empty disables it",
     },
     Flag {
         name: "webhook-url",
@@ -328,6 +335,7 @@ pub fn usage() -> String {
     for (env, help) in SECRET_ENV {
         s += &format!("  ${env}\n    \t{help}\n");
     }
+    s += "Client commands (query a running tickd): tickd jobs | runs JOB | alerts | audit | mcp; see tickd help\n";
     s
 }
 
@@ -515,10 +523,16 @@ pub fn parse_config(
             "-public-url {public_url:?}: must start with http:// or https://"
         )));
     }
+    if !get("read-token").is_empty() && get("read-token") == get("admin-token") {
+        return Err(invalid(
+            "-read-token must differ from -admin-token".to_string(),
+        ));
+    }
     let mut c = Config {
         listen: get("listen"),
         db: get("db"),
         admin_token: get("admin-token"),
+        read_token: get("read-token"),
         webhook_url: get("webhook-url"),
         slack_url,
         slack_channel: get("slack-channel"),

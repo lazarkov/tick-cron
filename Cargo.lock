@@ -1987,6 +1987,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",

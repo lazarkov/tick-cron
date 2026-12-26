@@ -6,6 +6,11 @@
 # disables the admin endpoints. Generate one: openssl rand -hex 32
 #TICKD_ADMIN_TOKEN=
 
+# Read-only token for the queries only: the web UI, `tickd jobs|runs|alerts|audit` and
+# `tickd mcp` (AI assistants). It cannot report runs, change jobs or manage tokens. Must differ
+# from the admin token. Generate one: openssl rand -hex 32
+#TICKD_READ_TOKEN=
+
 # Listen address (default here 127.0.0.1:8080; put a TLS proxy in front).
 #TICKD_LISTEN=127.0.0.1:8080
 # SQLite database (default /var/lib/tickd/tickd.db, the unit's StateDirectory).

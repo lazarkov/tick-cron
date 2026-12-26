@@ -59,6 +59,8 @@ Cron is smaller when idle and starts faster with a very large crontab. Tick jour
 | Per-user limits on runs, processes and stored output | – | yes |
 | Runs from all hosts in one place (`tickd`, web UI) | – | yes |
 
+`tickd` is the optional control plane: each host reports its jobs and runs to it, and it raises the alerts. [Try its web UI](https://lazarkov.github.io/tick-cron/demo/) with sample data from three hosts (a recording; no server behind it).
+
 A failed job and its retries, as the journal records them:
 
 ```

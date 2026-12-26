@@ -1,6 +1,6 @@
 //! Go-compatible formatting and parsing helpers.
 //!
-//! Tick's messages (run reasons, warnings, CLI output) were defined by the Go implementation,
+//! tick's messages (run reasons, warnings, CLI output) were defined by the Go implementation,
 //! which prints durations with `time.Duration.String`, quotes with `%q` and times as RFC 3339.
 //! These helpers reproduce those formats exactly so journals and logs read the same.
 use jiff::Timestamp;

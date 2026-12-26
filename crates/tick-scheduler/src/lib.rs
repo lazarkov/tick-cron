@@ -1,4 +1,4 @@
-//! Tick's tick loop: it computes which jobs are due, dispatches them to an executor, and decides
+//! tick's tick loop: it computes which jobs are due, dispatches them to an executor, and decides
 //! what happens to fire times that passed while the agent was down or the clock jumped (catch-up
 //! policy, off by default; `# tick: catchup=true` per job). Port of `internal/scheduler`.
 //!
@@ -11,7 +11,7 @@
 //!   clock jumped forward). With catch-up on, the job runs once, scheduled at the latest missed
 //!   time (anacron/systemd `Persistent=` style). With catch-up off, the misses are recorded as one
 //!   skipped run with a reason; they are never silent. Deviation: cronie runs fixed-time jobs
-//!   skipped by a forward jump of up to 3h; Tick leaves that to DST handling in the cron
+//!   skipped by a forward jump of up to 3h; tick leaves that to DST handling in the cron
 //!   expression and to the catch-up policy.
 //! - Backward clock jumps of up to `backward_reset` (default 3h) never re-run a fire time that
 //!   already ran: jobs wait until the wall clock passes their last fire. Deviation: cronie keeps

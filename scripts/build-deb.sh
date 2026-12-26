@@ -50,7 +50,7 @@ if [[ ${1:-} != --in-container ]]; then
 	exec docker run --rm ${plat[@]+"${plat[@]}"} \
 		-v "$repo:/src:ro" -v "$tgt:/tgt" -v "$out:/out" "${reg[@]}" \
 		-e CARGO_TARGET_DIR=/tgt -e CARGO_FLAGS="${CARGO_FLAGS:---locked}" \
-		-e MAINTAINER="${MAINTAINER:-Tick Maintainers <maintainers@example.org>}" \
+		-e MAINTAINER="${MAINTAINER:-tick Maintainers <maintainers@example.org>}" \
 		-e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e DEB_ARCH="${DEB_ARCH:-}" \
 		-e TICK_FEATURES="${TICK_FEATURES-pam}" \
 		-w /src "${RUST_IMAGE:-rust:1-bookworm}" bash /src/scripts/build-deb.sh --in-container
@@ -162,7 +162,7 @@ doc_common() { # pkg docdir
 	gzip -9n -c >"$d/changelog.gz" <<-EOF # native package: changelog.gz
 		$pkg ($debver) unstable; urgency=medium
 
-		  * Built from the Tick workspace, version $version.
+		  * Built from the tick workspace, version $version.
 
 		 -- $MAINTAINER  $date_rfc
 	EOF
@@ -170,10 +170,10 @@ doc_common() { # pkg docdir
 		cat <<-EOF
 			Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 			Upstream-Name: tick
-			Source: the Tick Cargo workspace
+			Source: the tick Cargo workspace
 
 			Files: *
-			Copyright: $(date -u -d "$date_rfc" +%Y) Tick contributors
+			Copyright: $(date -u -d "$date_rfc" +%Y) tick contributors
 			License: Apache-2.0
 
 			License: Apache-2.0
@@ -237,11 +237,11 @@ install -m 0644 "$src/packaging/systemd/tick.default" "$r/etc/default/tick"
 doc_common tick "$r/usr/share/doc/tick"
 install -m 0644 "$src/README.md" "$src/docs/install.md" "$src/docs/migration.md" \
 	"$src/docs/rollback.md" "$r/usr/share/doc/tick/"
-tick_usage | manpage tick 1 "Tick" "crontab-compatible cron with retries, logs and alerts" |
+tick_usage | manpage tick 1 "tick" "crontab-compatible cron with retries, logs and alerts" |
 	gzip -9n >"$r/usr/share/man/man1/tick.1.gz"
 # tick-crontab(1) is written by hand (packaging/man); stamp its date and version like the others.
 sed '/^\.TH /c\
-.TH TICK-CRONTAB 1 "'"$(date -u -d "$date_rfc" +%Y-%m-%d)"'" "tick-crontab '"$debver"'" "Tick"' \
+.TH TICK-CRONTAB 1 "'"$(date -u -d "$date_rfc" +%Y-%m-%d)"'" "tick-crontab '"$debver"'" "tick"' \
 	"$src/packaging/man/tick-crontab.1" | gzip -9n >"$r/usr/share/man/man1/tick-crontab.1.gz"
 {
 	echo "tick-uplink is started by tick itself (tick run, tick exec, tick shadow --push) when a"
@@ -250,7 +250,7 @@ sed '/^\.TH /c\
 	echo "and backoff, and spools what it cannot deliver. It is not meant to be run by hand."
 	echo
 	echo "tick looks for it next to its own executable, then on PATH, or at \$TICK_UPLINK_BIN."
-} | manpage tick-uplink 1 "Tick" "control-plane reporting helper for tick" |
+} | manpage tick-uplink 1 "tick" "control-plane reporting helper for tick" |
 	gzip -9n >"$r/usr/share/man/man1/tick-uplink.1.gz"
 install -d "$r/usr/share/lintian/overrides"
 cat >"$r/usr/share/lintian/overrides/tick" <<-'EOF'
@@ -265,7 +265,7 @@ echo /etc/default/tick >"$r/DEBIAN/conffiles"
 deps=$(shlibdeps "$r/usr/bin/tick" "$r/usr/bin/tick-crontab" "$r/usr/lib/tick/tick-uplink")
 control tick "$r" "${deps:+$deps, }passwd" \
 	"crontab-compatible cron with retries, timeouts, logs and alerts" \
-	" Tick reads your crontabs unchanged and adds what cron never had: retries," \
+	" tick reads your crontabs unchanged and adds what cron never had: retries," \
 	" timeouts, overlap locks, captured output in a local run journal, output" \
 	" assertions, and \"works in my shell but not in cron\" diagnosis." \
 	" ." \
@@ -294,14 +294,14 @@ install -m 0644 "$src/docs/install.md" "$d/usr/share/doc/tickd/"
 	echo
 	echo "Every flag can be set through the TICKD_* variable shown; tickd.service reads"
 	echo "/etc/default/tickd. GET /healthz answers 200 when the server is up."
-} | manpage tickd 8 "Tick" "the Tick control plane" | sed 's#/etc/default/tick$#/etc/default/tickd#; s#/var/lib/tick/journal.db#/var/lib/tickd/tickd.db#; /migration.md\|rollback.md/d' |
+} | manpage tickd 8 "tick" "the tick control plane" | sed 's#/etc/default/tick$#/etc/default/tickd#; s#/var/lib/tick/journal.db#/var/lib/tickd/tickd.db#; /migration.md\|rollback.md/d' |
 	gzip -9n >"$d/usr/share/man/man8/tickd.8.gz"
 install -m 0755 "$src/packaging/debian/tickd/postinst" "$src/packaging/debian/tickd/prerm" \
 	"$src/packaging/debian/tickd/postrm" "$d/DEBIAN/"
 echo /etc/default/tickd >"$d/DEBIAN/conffiles"
 deps=$(shlibdeps "$d/usr/bin/tickd")
 control tickd "$d" "${deps:-libc6}" \
-	"control plane for Tick agents: alerts on failed, missed and late cron jobs" \
+	"control plane for tick agents: alerts on failed, missed and late cron jobs" \
 	" tickd ingests runs and heartbeats from tick agents, knows every job's expected" \
 	" schedule, and alerts (generic webhook, Slack) on failed, missed and too-long" \
 	" runs. It keeps run history and an audit log in SQLite (bundled)." \

@@ -1,5 +1,5 @@
 [Unit]
-Description=Hourly Tick shadow pass over cron's logs
+Description=Hourly tick shadow pass over cron's logs
 Documentation=file:///usr/share/doc/tick/migration.md
 
 [Timer]

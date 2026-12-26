@@ -1,6 +1,6 @@
 #!/bin/sh
 # postrm for tick. Leaves the crontab group, /var/spool/cron and every crontab alone: they
-# belong to the admin (and to cron, if installed). Purge deletes only Tick's own state, and
+# belong to the admin (and to cron, if installed). Purge deletes only tick's own state, and
 # /etc/pam.d/cron if postinst installed it and it is unchanged and not cron's (remove keeps it).
 set -e
 

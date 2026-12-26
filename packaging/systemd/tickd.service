@@ -1,4 +1,4 @@
-# tickd, the Tick control plane: ingests runs from agents, alerts on failed, missed and
+# tickd, the tick control plane: ingests runs from agents, alerts on failed, missed and
 # too-long runs. Installed disabled; set TICKD_ADMIN_TOKEN in /etc/default/tickd first.
 #
 #   systemctl enable --now tickd
@@ -7,7 +7,7 @@
 # tickd speaks plain HTTP: put a TLS-terminating proxy (nginx, caddy, haproxy) in front of it
 # before agents connect over a network, and keep TICKD_LISTEN on loopback behind it.
 [Unit]
-Description=Tick control plane (tickd)
+Description=tick control plane (tickd)
 Documentation=file:///usr/share/doc/tickd/install.md man:tickd(8)
 Wants=network-online.target
 After=network-online.target

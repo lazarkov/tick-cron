@@ -1,11 +1,11 @@
 # Going back to cron
 
-Tick never edits a crontab on its own. At every stage the crontabs (`/etc/crontab`,
+tick never edits a crontab on its own. At every stage the crontabs (`/etc/crontab`,
 `/etc/cron.d/*`, `/var/spool/cron/crontabs/*` or `/var/spool/cron/*`) contain exactly what you
 put there, so going back is a matter of which daemon runs and, after stage B, the lines you
 changed yourself.
 
-What Tick keeps, wherever you stop:
+What tick keeps, wherever you stop:
 
 | path | what | safe to delete |
 |------|------|----------------|
@@ -84,7 +84,7 @@ What happens:
 - **Control plane.** With `TICK_SERVER` set, tickd stops hearing from the host and will alert
   on missed runs; remove the host's jobs there or expect those alerts.
 
-Optionally keep Tick as an observer of cron (stage A) or remove it:
+Optionally keep tick as an observer of cron (stage A) or remove it:
 
 ```
 sudo systemctl enable --now tick-shadow.timer   # back to stage A

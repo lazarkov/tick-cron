@@ -87,7 +87,7 @@ fn debian_bookworm_corpus() {
             let tick = !tick_skips(name);
             if debian != tick {
                 failures.push(format!(
-                    "{}: Debian cron {} it, Tick {} it",
+                    "{}: Debian cron {} it, tick {} it",
                     rel(path),
                     if debian { "reads" } else { "ignores" },
                     if tick { "reads" } else { "ignores" }

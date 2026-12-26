@@ -131,7 +131,7 @@ pub fn default_path_with(getenv: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     }
 }
 
-/// Tick's per-user state directory (`$XDG_STATE_HOME/tick` or `~/.local/state/tick`).
+/// tick's per-user state directory (`$XDG_STATE_HOME/tick` or `~/.local/state/tick`).
 pub fn state_dir() -> PathBuf {
     state_dir_with(&real_getenv)
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tick-journal"
-description = "The Tick agent's local run journal (SQLite, WAL) with retention."
+description = "The tick agent's local run journal (SQLite, WAL) with retention."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

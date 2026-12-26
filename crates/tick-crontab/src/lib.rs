@@ -1,6 +1,6 @@
 //! Crontab file parser (user and system formats) with cronie-compatible semantics,
 //! including environment lines, CRON_TZ, the % convention and `# tick:` annotations. This
-//! is a port of Tick's Go package `internal/crontab`, and behaves identically. The
+//! is a port of tick's Go package `internal/crontab`, and behaves identically. The
 //! [`validate_main`] and [`next_main`] functions implement `tick validate` and `tick next`.
 //!
 //! # Lines
@@ -17,13 +17,13 @@
 //! # Six fields
 //!
 //! Classic cron has no seconds field: `* * * * * * cmd` means "every minute, run
-//! '* cmd'". Tick treats a line as 6-field when its first six tokens form a valid
+//! '* cmd'". tick treats a line as 6-field when its first six tokens form a valid
 //! seconds-first expression and a command (and user, for system crontabs) still follows,
 //! and warns that classic cron would read it differently.
 //!
 //! # Time zones
 //!
-//! CRON_TZ applies to the entries after it, as in cronie. Per the Tick spec, TZ does too
+//! CRON_TZ applies to the entries after it, as in cronie. Per the tick spec, TZ does too
 //! when no CRON_TZ is in effect (cronie itself only passes TZ to the job's environment);
 //! CRON_TZ wins when both are set. An empty value resets it.
 //!
@@ -229,7 +229,7 @@ pub const ASSERT_KEY_ALIASES: &[(&str, &str)] = &[
     ("expect.stdout~=", "expect.stdout~"),
 ];
 
-/// The `# tick:` keys Tick consumes: the agent's and the control plane's
+/// The `# tick:` keys tick consumes: the agent's and the control plane's
 /// ([`tick_api::annotations`]) plus the assertion keys and their aliases. Parse warns about
 /// other keys (and keeps them). Sorted.
 pub const KNOWN_ANNOTATION_KEYS: &[&str] = &[
@@ -543,7 +543,7 @@ impl Parser {
                 e.seconds = true;
                 e.schedule = toks[..6].join(" ");
                 rest = rests[6];
-                self.warn(n, format!("6-field schedule (leading seconds): Tick runs it with seconds, classic cron would treat {} as part of the command", quote(toks[5])));
+                self.warn(n, format!("6-field schedule (leading seconds): tick runs it with seconds, classic cron would treat {} as part of the command", quote(toks[5])));
             } else if let Some(err5) = err5 {
                 for (i, t) in toks[..5].iter().enumerate() {
                     if looks_like_path(t) {

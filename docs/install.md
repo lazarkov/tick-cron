@@ -1,6 +1,6 @@
-# Installing Tick
+# Installing tick
 
-Tick ships as three binaries:
+tick ships as three binaries:
 
 | binary        | what it is                                                                 |
 |---------------|-----------------------------------------------------------------------------|
@@ -8,7 +8,7 @@ Tick ships as three binaries:
 | `tick-uplink` | the helper `tick` starts only when it reports to a control plane (`--server` / `TICK_SERVER`); `tick` looks at `$TICK_UPLINK_BIN`, then next to itself, then (as root) `/usr/lib/tick/tick-uplink`, (as any other user) `PATH` |
 | `tickd`       | the control plane server (optional)                                         |
 
-Installing any of them changes nothing about cron. Which cron jobs Tick sees, runs or only
+Installing any of them changes nothing about cron. Which cron jobs tick sees, runs or only
 watches is decided later, step by step: see [migration.md](migration.md).
 
 ## Publishing a release
@@ -114,7 +114,7 @@ What the `tick` package does on install:
   `tick-shadow.timer` only if they were already running.
 
 It never stops, disables or reconfigures cron, and enables no unit. Removing the package
-(`apt remove tick`) stops and disables Tick's units; `apt purge tick` also deletes
+(`apt remove tick`) stops and disables tick's units; `apt purge tick` also deletes
 `/var/lib/tick`. Neither touches crontabs, the spool or the `crontab` group.
 
 The package works with or without the `cron` package installed. Without cron, nothing runs
@@ -289,7 +289,7 @@ sudo systemctl disable --now crond && sudo systemctl enable --now tick
 ### crontab on RHEL
 
 cronie's `/usr/bin/crontab` is **setuid root** (there is no `crontab` group on RHEL; the spool
-is 0700 root). Tick refuses to run setuid, so the RPM installs `/usr/bin/tick-crontab` with no
+is 0700 root). tick refuses to run setuid, so the RPM installs `/usr/bin/tick-crontab` with no
 set-id bit at all. As a result:
 
 - **root** can use it for any user: `sudo tick-crontab -u alice -e`, `-l`, `-r`;

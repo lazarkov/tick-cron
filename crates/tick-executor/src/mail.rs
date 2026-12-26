@@ -17,11 +17,11 @@
 //!   `@!:%-.,_+` (or starting with anything but a letter or digit) are refused, so a crontab
 //!   variable can never smuggle an option or a header into sendmail.
 //!
-//! Where Tick differs, it has to:
+//! Where tick differs, it has to:
 //!
 //! - Like cron, the mail holds stdout and stderr interleaved in the order the job wrote them
 //!   (as the executor read them from the two pipes; cron shares one pipe, so bytes written to
-//!   both within the same instant may come out stdout first). Tick keeps the last
+//!   both within the same instant may come out stdout first). tick keeps the last
 //!   [`crate::Spec::max_output`] bytes of that mixed output, not everything, preceded by a
 //!   `[tick: ...]` line when its head was dropped. This third tail is only kept for runs that
 //!   will be mailed; the journal keeps stdout and stderr apart, as always. (A run without it,

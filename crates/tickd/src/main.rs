@@ -1,4 +1,4 @@
-//! `tickd` is the Tick control plane: it ingests runs and heartbeats from agents, knows every
+//! `tickd` is the tick control plane: it ingests runs and heartbeats from agents, knows every
 //! job's expected schedule, alerts on failed, missed and too-long runs, and keeps history and
 //! an audit log. Port of the Go `cmd/tickd`.
 //!

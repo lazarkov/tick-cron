@@ -45,7 +45,7 @@ struct Job {
     sched: Vec<&'static str>,
     seps: Vec<&'static str>,
     user: &'static str,
-    /// The command as Tick should report it (literal % allowed: rendered as \%).
+    /// The command as tick should report it (literal % allowed: rendered as \%).
     cmd: String,
     /// Lines of standard input (rendered after an unescaped %).
     stdin: Option<Vec<String>>,

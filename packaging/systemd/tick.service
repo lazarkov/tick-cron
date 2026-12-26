@@ -1,4 +1,4 @@
-# Tick in replace mode: runs every crontab on the host, as crond does.
+# tick in replace mode: runs every crontab on the host, as crond does.
 #
 # Installed disabled. Turning it on is a deliberate switch away from cron (two daemons reading
 # the same crontabs run every job twice):
@@ -11,7 +11,7 @@
 #
 # Settings: /etc/default/tick (TICK_JOURNAL, TICK_SERVER, TICK_TOKEN_FILE, TICK_ARGS, ...).
 [Unit]
-Description=Tick cron daemon (replace mode: runs the system and user crontabs)
+Description=tick cron daemon (replace mode: runs the system and user crontabs)
 Documentation=file:///usr/share/doc/tick/migration.md man:tick(1)
 After=remote-fs.target nss-user-lookup.target network.target time-sync.target
 Wants=nss-user-lookup.target

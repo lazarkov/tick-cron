@@ -23,7 +23,7 @@
 //! class map) and does not document its thread safety, while tick runs jobs on many threads:
 //! every call here holds one process-wide lock.
 //!
-//! All `unsafe` in Tick's SELinux support lives in this crate (besides the `pre_exec`
+//! All `unsafe` in tick's SELinux support lives in this crate (besides the `pre_exec`
 //! registration in tick-executor's `privdrop`, which needs no libselinux).
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -396,7 +396,7 @@ mod imp {
     fn unavailable(call: &'static str) -> Error {
         Error {
             call,
-            message: "this build of Tick has no SELinux support (Linux, feature `selinux`)".into(),
+            message: "this build of tick has no SELinux support (Linux, feature `selinux`)".into(),
         }
     }
 

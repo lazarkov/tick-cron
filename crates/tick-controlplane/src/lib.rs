@@ -1,4 +1,4 @@
-//! The Tick control plane (`tickd`) as a library: ingest, heartbeats, the expected-schedule
+//! The tick control plane (`tickd`) as a library: ingest, heartbeats, the expected-schedule
 //! engine, alert routing and delivery, the audit log, and the [`Store`] boundary with an
 //! in-memory and a SQLite implementation. Port of the Go package `tick/controlplane`.
 //!

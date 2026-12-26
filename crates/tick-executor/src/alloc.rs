@@ -3,7 +3,7 @@
 
 /// Caps glibc's malloc at one arena. By default glibc gives threads their own arenas (up to
 /// 8 per core), and memory freed in them is rarely returned, so a daemon that briefly runs a
-/// few jobs at once keeps their peak forever. Tick's threads allocate little, so one shared
+/// few jobs at once keeps their peak forever. tick's threads allocate little, so one shared
 /// arena costs nothing measurable. A no-op elsewhere (musl, macOS).
 pub fn limit_malloc_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

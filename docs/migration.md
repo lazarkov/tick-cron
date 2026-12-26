@@ -1,9 +1,9 @@
-# Moving from cron to Tick
+# Moving from cron to tick
 
 Three stages, each one reversible on its own (see [rollback.md](rollback.md)). Stay at any
 stage as long as you like; many hosts never need more than the first two.
 
-| stage | what runs your jobs | what Tick changes | risk |
+| stage | what runs your jobs | what tick changes | risk |
 |-------|---------------------|-------------------|------|
 | A. shadow  | cron            | nothing (optionally writes its own journal)        | none |
 | B. exec    | cron, through `tick exec` for the jobs you pick | the crontab lines you edit | those jobs only |
@@ -63,7 +63,7 @@ automatically; spool files are user crontabs.
 
 ### Keep a history
 
-`--record` writes the observed runs and the missed ones into Tick's journal; it is idempotent,
+`--record` writes the observed runs and the missed ones into tick's journal; it is idempotent,
 so overlapping passes are fine. The package's timer does this hourly:
 
 ```
@@ -120,7 +120,7 @@ Things to get right:
 - **Absolute path.** Cron's `PATH` is `/usr/bin:/bin`: the package installs `/usr/bin/tick`;
   a source install in `/usr/local/bin` must be written out in full.
 - **`%` is still cron's.** Cron turns an unescaped `%` into a newline before `tick exec` sees
-  the line; escape it as `\%` exactly as you would without Tick.
+  the line; escape it as `\%` exactly as you would without tick.
 - **The journal follows the user.** Each crontab owner gets `~/.local/state/tick/journal.db`
   (cron sets `HOME`). To keep root's jobs in the same journal as the services, add an
   environment line to root's crontab or to the `/etc/cron.d` file:
@@ -142,7 +142,7 @@ Check results with `tick logs nightly-db`, `tick logs --failed`, `tick logs nigh
 sudo tick validate /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*
 ```
 
-Fix every error; read the warnings. A file that does not parse would not run under Tick.
+Fix every error; read the warnings. A file that does not parse would not run under tick.
 
 ### 2. Move per-job settings into annotations (optional)
 
@@ -167,7 +167,7 @@ has `catchup=true` (cron does not catch up either).
 
 ```
 sudo tick next /etc/crontab
-sudo tick status --journal /var/lib/tick/journal.db    # every job Tick will run, and when
+sudo tick status --journal /var/lib/tick/journal.db    # every job tick will run, and when
 ```
 
 ### 4. Switch

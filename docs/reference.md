@@ -1,4 +1,4 @@
-# Tick reference
+# tick reference
 
 Commands, cron compatibility, multi-user safety and the control plane in detail. For a tour, see the [README](../README.md); for installing and moving from cron, [install.md](install.md) and [migration.md](migration.md).
 
@@ -23,7 +23,7 @@ $ tick logs nightly-db --failed
 ```
 The journal lives at `$TICK_JOURNAL`, else under `$XDG_STATE_HOME/tick/` (or `~/.local/state/tick/`); as root always in `/var/lib/tick/` (with the locks), never under `$HOME` or `$TMPDIR`.
 
-`tick` is also the `crontab` command: installed setgid `crontab` as `/usr/bin/crontab` (or `tick-crontab`), it behaves like Debian's crontab(1), honours `/etc/cron.allow` and `/etc/cron.deny`, and refuses to install a crontab Tick's parser rejects (`crontab -e` offers to re-edit). Run that way it does nothing but `crontab`.
+`tick` is also the `crontab` command: installed setgid `crontab` as `/usr/bin/crontab` (or `tick-crontab`), it behaves like Debian's crontab(1), honours `/etc/cron.allow` and `/etc/cron.deny`, and refuses to install a crontab tick's parser rejects (`crontab -e` offers to re-edit). Run that way it does nothing but `crontab`.
 
 Like cron, `tick run` mails a job's output (stdout and stderr interleaved, in order) via `/usr/sbin/sendmail` (`--sendmail PATH` or `$TICK_SENDMAIL`; empty turns mail off; sent in the background so a slow MTA never delays a run; with no sendmail installed the output is discarded and logged once, as cron does) to `MAILTO` (default: the crontab's owner; `MAILTO=""` turns it off). The annotation `mail=failure` mails only failed runs, `mail=never` never. As root it applies cron's checks before running a crontab: spool files must belong to their user (or root, as cronie's crontab writes them) and be private, `/etc/cron.d` files must belong to root and not be group- or world-writable, no hard links, and `cron.d` names other than letters, digits, `-` and `_` (e.g. `job.disabled`) are ignored. Jobs run in their own process group (and their own session when tick has a terminal), as their user from their user's home. Before switching users it refuses expired accounts and passwords past their aging limits, as pam_unix's account check does (from /etc/shadow, no libpam needed). Built with `--features pam` (Linux-PAM, needs libpam0g-dev), each job also gets a full PAM `cron` session like cronie's: access and time rules, limits, loginuid, PAM environment. `expect.file` checks for another user's job run with that user's rights. As root, the tick-uplink helper runs as the `tick-uplink` system user when it exists. Built with `--features selinux` (the RPM default), each job runs in the SELinux context cronie would give it, after cronie's check of the crontab file's label (refused when enforcing, logged when permissive); the RPM runs tick.service in `crond_t` for this via a small policy module.
 
@@ -61,7 +61,7 @@ Annotation keys: agent `name retries backoff timeout lock catchup mail`, control
 
 ## Security in detail
 
-A cron daemon runs as root and executes code written by every user on the host. Tick is built on the assumption that any of those users, any job's output, and any host reporting to `tickd` may be hostile. Before release, five AI agents each attacked one area: the job runner, the crontab parsers (with fuzzing), `tickd`, the packaging, and the CLI and its commands. Every finding was fixed with a test, apart from the limits listed below. This was not a third-party audit.
+A cron daemon runs as root and executes code written by every user on the host. tick is built on the assumption that any of those users, any job's output, and any host reporting to `tickd` may be hostile. Before release, five AI agents each attacked one area: the job runner, the crontab parsers (with fuzzing), `tickd`, the packaging, and the CLI and its commands. Every finding was fixed with a test, apart from the limits listed below. This was not a third-party audit.
 
 **Crontabs and privileges**
 - Crontab files get cron's trust checks: spool files must belong to their user and be private, `/etc/cron.d` files must belong to root and not be writable by others, and hard links are refused. User crontabs over 1 MiB are not loaded.
@@ -94,6 +94,6 @@ A cron daemon runs as root and executes code written by every user on the host. 
 
 **Known limits**
 - Root's jobs are not put in cgroups, as under cron: root can leave any cgroup anyway.
-- Containment needs cgroup v2 that tick may manage: `Delegate=yes` in the shipped unit, or a writable `/sys/fs/cgroup` in a container. Without it, timeouts end the job's process group only, as under cron, and the process cap falls back to `RLIMIT_NPROC`. Tick says at start which applies.
+- Containment needs cgroup v2 that tick may manage: `Delegate=yes` in the shipped unit, or a writable `/sys/fs/cgroup` in a container. Without it, timeouts end the job's process group only, as under cron, and the process cap falls back to `RLIMIT_NPROC`. tick says at start which applies.
 - Behind a reverse proxy, `tickd` sees every client as the proxy's address, so the per-address limits apply to the proxy as a whole.
 - `tick shadow` trusts only journal entries that journald attributes to cron. Plain log files carry no such proof and can be forged by local users.

@@ -1,6 +1,6 @@
 [package]
 name = "tickd"
-description = "Tick control plane server"
+description = "tick control plane server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

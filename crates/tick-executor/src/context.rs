@@ -1,4 +1,4 @@
-//! Cancellation, the Rust counterpart of Go's `context.Context` as Tick uses it: a token that
+//! Cancellation, the Rust counterpart of Go's `context.Context` as tick uses it: a token that
 //! is canceled explicitly, when its parent is, or when a deadline passes, and that blocking
 //! code can wait on (`done()` is a channel that becomes ready on cancellation).
 use crossbeam_channel::{Receiver, Sender, select};

@@ -57,7 +57,7 @@ if [[ ${1:-} != --in-container ]]; then
 		-e RUSTUP_HOME=/opt/rust/rustup -e CARGO_HOME=/opt/rust/cargo \
 		-e CARGO_TARGET_DIR=/tgt -e CARGO_FLAGS="${CARGO_FLAGS:---locked}" \
 		-e RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-stable}" -e TICK_FEATURES="${TICK_FEATURES-pam,selinux}" \
-		-e PACKAGER="${PACKAGER:-Tick Maintainers <maintainers@example.org>}" \
+		-e PACKAGER="${PACKAGER:-tick Maintainers <maintainers@example.org>}" \
 		-e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e RPM_ARCH="${RPM_ARCH:-}" \
 		-w /src "${RPM_IMAGE:-rockylinux:9}" bash /src/scripts/build-rpm.sh --in-container
 fi

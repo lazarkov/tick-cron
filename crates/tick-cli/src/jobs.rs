@@ -197,7 +197,7 @@ pub const CLUSTER_HOST_FILE: &str = "/var/spool/cron/.cron.hostname";
 /// install temp files a killed `crontab` left behind.
 ///
 /// * Cluster: cronie's `crond -c` runs the user crontabs of a (shared) spool only on the host
-///   named in [`CLUSTER_HOST_FILE`]. Tick has no `-c` switch: the file existing is the opt-in.
+///   named in [`CLUSTER_HOST_FILE`]. tick has no `-c` switch: the file existing is the opt-in.
 ///   When it names another host (or is empty: no host), the user crontabs in the spool
 ///   directories are not loaded here; system crontabs (/etc/crontab, /etc/cron.d) and
 ///   `--crontab` files always are. As root the file must be a regular file owned by root and
@@ -725,7 +725,7 @@ pub fn last_scheduled(store: Arc<dyn Store>) -> HistoryFn {
                 ..Query::default()
             })
             .ok()?;
-        // Only Tick's own runs count: `tick shadow --record` writes cron's runs and the fires
+        // Only tick's own runs count: `tick shadow --record` writes cron's runs and the fires
         // cron missed (IDs "obs-…") into the same journal, and those must not look like runs
         // `tick run` already handled (or skipped) when switching from cron.
         runs.iter()

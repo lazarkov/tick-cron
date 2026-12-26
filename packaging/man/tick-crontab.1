@@ -1,6 +1,6 @@
-.\" tick-crontab(1): crontab(1) as provided by Tick.
+.\" tick-crontab(1): crontab(1) as provided by tick.
 .\" Installed by scripts/build-deb.sh as /usr/share/man/man1/tick-crontab.1.gz.
-.TH TICK-CRONTAB 1 "2026-12-24" "tick" "Tick"
+.TH TICK-CRONTAB 1 "2026-12-24" "tick" "tick"
 .SH NAME
 tick-crontab, crontab \- maintain crontab files for tick and cron
 .SH SYNOPSIS
@@ -61,7 +61,7 @@ The first form installs
 (or standard input, given as
 .BR \- )
 as the user's crontab, replacing any previous one.
-The file is checked with Tick's crontab parser first: errors are reported with their line
+The file is checked with tick's crontab parser first: errors are reported with their line
 numbers and nothing is installed; warnings are printed and the file is installed.
 .PP
 The new crontab is written to a temporary file in the spool directory and renamed over the
@@ -161,7 +161,7 @@ or exit 1 when none is set.
 .TP
 .BI \-x " flags"
 cronie's debugging flags.
-Tick has no debugging build: the option is accepted and ignored with a note on standard
+tick has no debugging build: the option is accepted and ignored with a note on standard
 error.
 .SH CLUSTERS
 Several hosts can share one spool directory (over NFS, for instance) and still run each
@@ -262,7 +262,7 @@ or
 an access refusal, a failed editor.
 .SH DIFFERENCES FROM CRON'S CRONTAB
 .IP \(bu 2
-Crontabs are checked with Tick's parser, which also knows Tick's annotations (the
+Crontabs are checked with tick's parser, which also knows tick's annotations (the
 .B "# tick:"
 comments) and warns about lines cron would treat differently.
 .IP \(bu 2

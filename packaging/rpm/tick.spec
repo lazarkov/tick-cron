@@ -1,4 +1,4 @@
-# tick.spec: the Tick agent for RHEL 9 / Rocky / Alma / Fedora. Built by scripts/build-rpm.sh
+# tick.spec: the tick agent for RHEL 9 / Rocky / Alma / Fedora. Built by scripts/build-rpm.sh
 # from binaries it has already compiled (it passes tick_version, tick_bin, tick_src and,
 # when man pages exist, tick_man). Not for building from a source tarball.
 #
@@ -50,7 +50,7 @@ Requires(pre):  shadow-utils
 %{?systemd_requires}
 
 %description
-Tick reads your crontabs unchanged and adds what cron never had: retries,
+tick reads your crontabs unchanged and adds what cron never had: retries,
 timeouts, overlap locks, captured output in a local run journal, output
 assertions, and "works in my shell but not in cron" diagnosis.
 
@@ -108,7 +108,7 @@ done
 # home directory. Kept on erase, like other system users (its uid may own files).
 getent group tick-uplink >/dev/null || groupadd -r tick-uplink
 getent passwd tick-uplink >/dev/null ||
-	useradd -r -g tick-uplink -M -d /nonexistent -s /sbin/nologin -c "Tick uplink helper" tick-uplink
+	useradd -r -g tick-uplink -M -d /nonexistent -s /sbin/nologin -c "tick uplink helper" tick-uplink
 exit 0
 
 %post
@@ -196,4 +196,4 @@ fi
 
 %changelog
 * %{tick_date} %{tick_packager} - %{tick_version}-1
-- Built from the Tick workspace.
+- Built from the tick workspace.

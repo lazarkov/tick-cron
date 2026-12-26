@@ -70,9 +70,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Debian packages
-        run: DEB_ARCH=${{ matrix.deb }} OUT=$PWD/dist MAINTAINER="${{ vars.TICK_MAINTAINER || 'Tick maintainers <packages@tick.invalid>' }}" scripts/build-deb.sh
+        run: DEB_ARCH=${{ matrix.deb }} OUT=$PWD/dist MAINTAINER="${{ vars.TICK_MAINTAINER || 'tick maintainers <packages@tick.invalid>' }}" scripts/build-deb.sh
       - name: RPM packages
-        run: RPM_ARCH=${{ matrix.rpm }} OUT=$PWD/dist PACKAGER="${{ vars.TICK_MAINTAINER || 'Tick maintainers <packages@tick.invalid>' }}" scripts/build-rpm.sh
+        run: RPM_ARCH=${{ matrix.rpm }} OUT=$PWD/dist PACKAGER="${{ vars.TICK_MAINTAINER || 'tick maintainers <packages@tick.invalid>' }}" scripts/build-rpm.sh
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.deb }}
@@ -171,7 +171,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=${GITHUB_REF_NAME#v}
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Tick $v" --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "tick $v" --generate-notes \
             "site/releases/v$v"/* site/apt/pool/main/t/*.deb site/rpm/el9/*/*.rpm site/install.sh site/tick.asc
 
   pages:

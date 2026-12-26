@@ -1,4 +1,4 @@
-//! The one place Tick needs `unsafe`: work between fork and exec that std cannot do.
+//! The one place tick needs `unsafe`: work between fork and exec that std cannot do.
 //!
 //! std's `CommandExt::uid`/`gid` cannot set supplementary groups (`groups` is unstable), and
 //! std runs `pre_exec` closures only after its own uid switch and directory change, so the whole

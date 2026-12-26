@@ -362,7 +362,7 @@ pub mod pam {
     /// `PAM_TTY` for job sessions, as cronie sets it.
     pub const TTY: &str = "cron";
 
-    /// The PAM service: `cron` (Debian, the name Tick documents), else `crond` where only that
+    /// The PAM service: `cron` (Debian, the name tick documents), else `crond` where only that
     /// file exists (cronie on Red Hat/SUSE), so a stock config applies either way.
     pub fn service() -> &'static str {
         let has = |n: &str| {

@@ -13,7 +13,7 @@
 //!
 //! `expect.newer` and `expect.minsize` require `expect.file`.
 //!
-//! The [`go`] module holds the Go-compatible duration, quoting and time helpers the other Tick
+//! The [`go`] module holds the Go-compatible duration, quoting and time helpers the other tick
 //! crates use to keep messages identical to the Go implementation.
 #![forbid(unsafe_code)]
 
@@ -442,7 +442,7 @@ pub fn parse_go_int(s: &str) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
-/// Parses a float like Go's `strconv.ParseFloat` for the plain decimal forms Tick accepts
+/// Parses a float like Go's `strconv.ParseFloat` for the plain decimal forms tick accepts
 /// ("1", "1.5", ".5", "1e3"); Rust-only spellings such as "inf" are accepted as in Go.
 fn parse_float(s: &str) -> Option<f64> {
     if s.is_empty() || s.contains('_') {

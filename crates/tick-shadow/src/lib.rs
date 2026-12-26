@@ -1,4 +1,4 @@
-//! Tick's zero-edit mode: reads the CRON lines that cron already writes to syslog or the
+//! tick's zero-edit mode: reads the CRON lines that cron already writes to syslog or the
 //! journal, turns them into observed runs, matches them to crontab entries, and finds fire
 //! times that never ran, without executing anything or touching the crontab.
 //! Port of the Go package `internal/shadow`.

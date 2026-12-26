@@ -1,6 +1,6 @@
-# Tick
+# tick
 
-Tick is a cron daemon written in Rust. It runs standard crontabs (`/etc/crontab`, `/etc/cron.d`, the user spool) with cron's semantics, and adds a run journal, retries, timeouts, overlap locks, output checks and alerting. An optional control plane, `tickd`, collects runs from many hosts.
+tick is a cron daemon written in Rust. It runs standard crontabs (`/etc/crontab`, `/etc/cron.d`, the user spool) with cron's semantics, and adds a run journal, retries, timeouts, overlap locks, output checks and alerting. An optional control plane, `tickd`, collects runs from many hosts.
 
 Per-job settings go in a comment, so a crontab stays valid for cron:
 
@@ -11,17 +11,17 @@ Per-job settings go in a comment, so a crontab stays valid for cron:
 
 ## Performance
 
-Debian's `cron` 3.0pl1 and Tick on the same Linux host (arm64, Docker, 4 CPUs each, no network), both running as root.
+Debian's `cron` 3.0pl1 and tick on the same Linux host (arm64, Docker, 4 CPUs each, no network), both running as root.
 
-<p align="center"><img src="docs/img/bench-start.svg" alt="Time until the last job started: 1,000 jobs due at once, cron 2.3 s, Tick 0.41 s; 300 long-running jobs, cron 1.27 s, Tick 0.14 s" width="760"></p>
+<p align="center"><img src="docs/img/bench-start.svg" alt="Time until the last job started: 1,000 jobs due at once, cron 2.3 s, tick 0.41 s; 300 long-running jobs, cron 1.27 s, tick 0.14 s" width="760"></p>
 
-Cron forks a copy of itself for every job and keeps it until the job ends. Tick supervises each run from a thread of one process and starts root's jobs with `posix_spawn`, so many simultaneous or long-running jobs cost it far less.
+Cron forks a copy of itself for every job and keeps it until the job ends. tick supervises each run from a thread of one process and starts root's jobs with `posix_spawn`, so many simultaneous or long-running jobs cost it far less.
 
-<p align="center"><img src="docs/img/bench-memory.svg" alt="Memory: 300 long-running jobs, cron 72.8 MB, Tick 10.3 MB; idle with 10 jobs, cron 0.67 MB, Tick 1.43 MB" width="760"></p>
+<p align="center"><img src="docs/img/bench-memory.svg" alt="Memory: 300 long-running jobs, cron 72.8 MB, tick 10.3 MB; idle with 10 jobs, cron 0.67 MB, tick 1.43 MB" width="760"></p>
 
-<p align="center"><img src="docs/img/bench-cpu.svg" alt="CPU time: 1,000 jobs due at once, cron 2.4 s, Tick 1.44 s; heavy job output, cron 0.78 s, Tick 0.7 s" width="760"></p>
+<p align="center"><img src="docs/img/bench-cpu.svg" alt="CPU time: 1,000 jobs due at once, cron 2.4 s, tick 1.44 s; heavy job output, cron 0.78 s, tick 0.7 s" width="760"></p>
 
-| | cron | Tick |
+| | cron | tick |
 |---|---|---|
 | 1,000 jobs due at once: last job started after | 2.30 s | **0.41 s** |
 | 1,000 jobs due at once: CPU used | 2.4 s | **1.44 s** |
@@ -33,7 +33,7 @@ Cron forks a copy of itself for every job and keeps it until the job ends. Tick 
 | Idle: memory | **0.67 MB** | 1.43 MB |
 | 5,000-job crontab: startup | **8–10 ms** | 27–28 ms |
 
-Cron is smaller when idle and starts faster with a very large crontab. Tick journals every run in these tests; in the heavy-output test cron discarded the output, since no mail transfer agent was installed. Tick applies crontab edits through inotify; cron checks once a minute. The measurements were taken before the most recent security changes, which affect only other users' jobs and catch-up after long downtime.
+Cron is smaller when idle and starts faster with a very large crontab. tick journals every run in these tests; in the heavy-output test cron discarded the output, since no mail transfer agent was installed. tick applies crontab edits through inotify; cron checks once a minute. The measurements were taken before the most recent security changes, which affect only other users' jobs and catch-up after long downtime.
 
 ## Rust
 
@@ -43,7 +43,7 @@ Cron is smaller when idle and starts faster with a very large crontab. Tick jour
 
 ## Features
 
-| | cron | Tick |
+| | cron | tick |
 |---|:-:|:-:|
 | Crontabs, `/etc/cron.d`, `MAILTO`, `@reboot`, `%` stdin | yes | yes |
 | Cron's ownership and permission checks on crontab files; PAM; SELinux contexts as in cronie | yes | yes |
@@ -122,7 +122,7 @@ The terminal client and `tickd mcp` need only the read-only token (`tickd -read-
 
 ## Security
 
-A cron daemon runs as root and executes code written by every user on the host. Tick treats those users, their jobs' output, and every host reporting to `tickd` as untrusted:
+A cron daemon runs as root and executes code written by every user on the host. tick treats those users, their jobs' output, and every host reporting to `tickd` as untrusted:
 
 - **Crontabs and privileges.** Crontab files get cron's ownership and permission checks. Each job switches to its user before it starts, with PAM and SELinux support as in cronie.
 - **Isolation between users.** Each user has limits on running jobs, processes and stored output. On Linux, each run of another user's job gets its own cgroup, so a timeout ends everything that run started.
@@ -141,7 +141,7 @@ Version 0.1.0. Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 and later) on
 curl -fsSL https://lazarkov.github.io/tick-cron/install.sh | sh
 ```
 
-The installer adds Tick's signed apt or dnf repository (Debian, Ubuntu, RHEL, Rocky, Alma, Fedora), so later versions arrive with `apt upgrade` or `dnf upgrade`. Elsewhere it installs the binaries in `/usr/local/bin`. It starts nothing and changes nothing about cron: see [Replacing cron](#replacing-cron). Add `--with-tickd` for the control plane, or `--dry-run` to see what it would do.
+The installer adds tick's signed apt or dnf repository (Debian, Ubuntu, RHEL, Rocky, Alma, Fedora), so later versions arrive with `apt upgrade` or `dnf upgrade`. Elsewhere it installs the binaries in `/usr/local/bin`. It starts nothing and changes nothing about cron: see [Replacing cron](#replacing-cron). Add `--with-tickd` for the control plane, or `--dry-run` to see what it would do.
 
 Or add the repository by hand:
 
@@ -171,16 +171,16 @@ Packages can also be built with Docker alone: `scripts/build-deb.sh` or `scripts
 
 ## Replacing cron
 
-Tick reads the same files cron reads, in place, so the crontabs themselves do not change. Moving over is a few commands on each host, and every step can be undone with one command ([docs/rollback.md](docs/rollback.md)). Install Tick first (above): its services are installed disabled, and cron keeps running untouched until step 4.
+tick reads the same files cron reads, in place, so the crontabs themselves do not change. Moving over is a few commands on each host, and every step can be undone with one command ([docs/rollback.md](docs/rollback.md)). Install tick first (above): its services are installed disabled, and cron keeps running untouched until step 4.
 
-**1. Check that Tick reads your crontabs.** Nothing runs and nothing changes:
+**1. Check that tick reads your crontabs.** Nothing runs and nothing changes:
 
 ```
 sudo tick validate /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/*   # RHEL: /var/spool/cron/*
 sudo tick next /etc/crontab                                                # next fire times of each entry
 ```
 
-Fix every error. A file that does not parse would not run under Tick.
+Fix every error. A file that does not parse would not run under tick.
 
 **2. Optionally, watch cron for a few days.** Shadow mode reads cron's own log lines and records what ran and what was missed. It executes nothing:
 
@@ -190,7 +190,7 @@ sudo systemctl enable --now tick-shadow.timer     # or keep a history, recorded 
 sudo tick logs --journal /var/lib/tick/shadow.db --since 7d
 ```
 
-**3. Optionally, try Tick on single jobs first.** Put `tick exec` in front of a command. Cron still schedules the job; that job gains retries, a timeout, an overlap lock and a journal entry per run:
+**3. Optionally, try tick on single jobs first.** Put `tick exec` in front of a command. Cron still schedules the job; that job gains retries, a timeout, an overlap lock and a journal entry per run:
 
 ```
 0 2 * * * /usr/bin/tick exec --job nightly-db --retries 2 --timeout 2h -- /usr/local/bin/backup.sh
@@ -212,28 +212,28 @@ Jobs cron had already started run to completion. `tick.service` conflicts with `
 
 ```
 systemctl status tick
-journalctl -u tick -f                          # Tick's own log: loads, reloads, warnings
+journalctl -u tick -f                          # tick's own log: loads, reloads, warnings
 sudo tick status                               # last and next run of every job
 sudo tick logs --failed --output               # failed runs, with their output
 ```
 
 Leave it through one full cycle of the schedules that matter: a day for hourly and daily jobs, a week for weekly ones.
 
-**One default differs from cron:** a run that would start while the previous run of the same job is still going is skipped. Add `lock=false` to the job's `# tick:` comment to allow overlapping runs, as cron does. Fire times missed while the daemon was down are not run later, as under cron, but Tick records them, and `catchup=true` runs a job once after downtime.
+**One default differs from cron:** a run that would start while the previous run of the same job is still going is skipped. Add `lock=false` to the job's `# tick:` comment to allow overlapping runs, as cron does. Fire times missed while the daemon was down are not run later, as under cron, but tick records them, and `catchup=true` runs a job once after downtime.
 
 Mail works as before: output goes to `MAILTO` through `/usr/sbin/sendmail` when an MTA is installed.
 
-**Going back:** `sudo systemctl disable --now tick && sudo systemctl enable --now cron` (RHEL: `crond`). Tick never modifies the crontabs. Any `# tick:` comments you added are ignored by cron, and `tick exec` lines from step 3 keep working under cron.
+**Going back:** `sudo systemctl disable --now tick && sudo systemctl enable --now cron` (RHEL: `crond`). tick never modifies the crontabs. Any `# tick:` comments you added are ignored by cron, and `tick exec` lines from step 3 keep working under cron.
 
 Per-job settings can then move into those comments (`retries timeout lock catchup mail`, `expect.*` checks, `alert late ping` for `tickd`). Reporting to a control plane is two lines in `/etc/default/tick`. The full guide, with RHEL details and the control plane, is [docs/migration.md](docs/migration.md).
 
 ## Commands
 
 ```
-tick validate [file…]               check crontabs before cron (or Tick) runs them
+tick validate [file…]               check crontabs before cron (or tick) runs them
 tick next "*/15 9-17 * * mon-fri"   when a schedule fires, in plain words
 tick run                            the cron daemon (replace mode)
-tick crontab [-l|-e|-r|file]        crontab(1), validated with Tick's parser
+tick crontab [-l|-e|-r|file]        crontab(1), validated with tick's parser
 tick exec --job NAME -- CMD…        wrap one command: keep cron, gain retries and history
 tick shadow                         observe-only: inventory and missed runs from cron's logs
 tick doctor <job|cmd>               why it works in your shell but not in cron

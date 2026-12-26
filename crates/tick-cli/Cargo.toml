@@ -1,6 +1,6 @@
 [package]
 name = "tick-cli"
-description = "The Tick agent CLI: exec, run, logs, status, doctor, shadow (validate and next via tick-crontab)."
+description = "The tick agent CLI: exec, run, logs, status, doctor, shadow (validate and next via tick-crontab)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,4 +1,4 @@
-# tickd.spec: the Tick control plane for RHEL 9 / Rocky / Alma / Fedora. Built by
+# tickd.spec: the tick control plane for RHEL 9 / Rocky / Alma / Fedora. Built by
 # scripts/build-rpm.sh from an already compiled binary (tick_version, tick_bin, tick_src).
 %global debug_package %{nil}
 %global __os_install_post %{nil}
@@ -6,7 +6,7 @@
 Name:           tickd
 Version:        %{tick_version}
 Release:        1%{?dist}
-Summary:        Control plane for Tick agents: alerts on failed, missed and late cron jobs
+Summary:        Control plane for tick agents: alerts on failed, missed and late cron jobs
 License:        Apache-2.0
 BuildRequires:  systemd-rpm-macros
 %{?systemd_requires}
@@ -54,4 +54,4 @@ install -D -m 0644 %{tick_src}/LICENSE %{buildroot}%{_defaultlicensedir}/tickd/L
 
 %changelog
 * %{tick_date} %{tick_packager} - %{tick_version}-1
-- Built from the Tick workspace.
+- Built from the tick workspace.

@@ -26,7 +26,7 @@ configure)
 		if getent group tick-uplink >/dev/null; then grp="--gid tick-uplink"; else grp=--user-group; fi
 		# shellcheck disable=SC2086
 		useradd --system $grp --no-create-home --home-dir /nonexistent \
-			--shell /usr/sbin/nologin --comment "Tick uplink helper" tick-uplink
+			--shell /usr/sbin/nologin --comment "tick uplink helper" tick-uplink
 	fi
 
 	# Journal, locks and spool of tick.service and tick-shadow.service.

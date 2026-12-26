@@ -92,7 +92,7 @@ fn fires_at(s: &dyn Schedule, t: Timestamp) -> bool {
 
 /// Assigns observed runs to jobs by command and user. When several jobs share a command, the
 /// one whose schedule fires at the observed time wins. Returns runs per job ID and the runs
-/// that match no job (e.g. a crontab Tick was not shown).
+/// that match no job (e.g. a crontab tick was not shown).
 pub fn match_runs(
     obs: &[Observed],
     jobs: &[Job],

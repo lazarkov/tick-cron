@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 /// Protocol versions this server speaks, newest first.
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Read-only access to tickd, the control plane of the Tick cron \
+const INSTRUCTIONS: &str = "Read-only access to tickd, the control plane of the tick cron \
 daemon: the cron jobs of every host that reports to it, their runs (exit code, duration, \
 output), open and resolved alerts (failed, missed, late, too long) and the audit log of \
 schedule changes. Jobs are named by ID or by name (add host when a name is on several hosts). \
@@ -223,7 +223,7 @@ pub async fn handle(c: &Client, msg: &Value) -> Option<Value> {
                 json!({
                     "protocolVersion": v,
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "tickd", "title": "tickd (Tick control plane)", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "tickd", "title": "tickd (tick control plane)", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 }),
             )

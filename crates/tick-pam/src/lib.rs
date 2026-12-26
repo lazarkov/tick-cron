@@ -19,7 +19,7 @@
 //! systems get the stub. Without the `link` feature the crate is that stub too, so the
 //! workspace builds without the PAM development files.
 //!
-//! All `unsafe` in Tick's PAM support lives in this crate.
+//! All `unsafe` in tick's PAM support lives in this crate.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
@@ -290,7 +290,7 @@ mod imp {
         Error {
             step: "pam_start",
             code: -1,
-            message: "this build of Tick has no PAM support (Linux, feature `pam`)".to_string(),
+            message: "this build of tick has no PAM support (Linux, feature `pam`)".to_string(),
         }
     }
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="210" viewBox="0 0 760 210" role="img" aria-labelledby="title desc">
-<title id="title">Time until the last job started: Tick vs cron</title>
-<desc id="desc">1,000 jobs due at once: cron 2.3 s, Tick 0.41 s; 300 long-running jobs: cron 1.27 s, Tick 0.14 s</desc>
+<title id="title">Time until the last job started: tick vs cron</title>
+<desc id="desc">1,000 jobs due at once: cron 2.3 s, tick 0.41 s; 300 long-running jobs: cron 1.27 s, tick 0.14 s</desc>
 <style>
   .t { font: 600 16px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #1f2328; }
   .s { font: 400 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #59636e; }
@@ -21,7 +21,7 @@
 <text class="t" x="0" y="20">Time until the last job started</text>
 <text class="s" x="0" y="39">seconds after the minute, lower is better</text>
 <rect class="tick" x="610" y="10" width="12" height="12" rx="2"/>
-<text class="k" x="628" y="20">Tick</text>
+<text class="k" x="628" y="20">tick</text>
 <rect class="cron" x="680" y="10" width="12" height="12" rx="2"/>
 <text class="k" x="698" y="20">cron</text>
 <line class="grid" x1="196.0" y1="66" x2="196.0" y2="184"/>

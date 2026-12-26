@@ -1,5 +1,5 @@
 //! `tick crontab`: install, list, edit and remove a user's crontab, compatible with the
-//! `crontab(1)` of Debian's `cron` package and of cronie, so Tick can replace `cron` outright.
+//! `crontab(1)` of Debian's `cron` package and of cronie, so tick can replace `cron` outright.
 //!
 //! ```text
 //! crontab [-u user] file|-          install file (or stdin) as the crontab
@@ -566,7 +566,7 @@ fn header_safe(s: &str) -> String {
         .collect()
 }
 
-/// Validates `text` with Tick's crontab parser, printing every diagnostic; false on errors.
+/// Validates `text` with tick's crontab parser, printing every diagnostic; false on errors.
 fn check(app: &App, name: &str, text: &str) -> bool {
     let f = tick_crontab::parse_str(text, name, tick_crontab::Kind::User);
     for d in &f.diagnostics {

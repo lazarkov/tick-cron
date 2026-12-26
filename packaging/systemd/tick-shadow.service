@@ -1,12 +1,12 @@
-# Observe-only Tick: reads cron's own log lines, compares them with the crontabs, and records
-# observed and missed runs in a Tick journal (/var/lib/tick/shadow.db). Executes no job and changes nothing in cron.
+# Observe-only tick: reads cron's own log lines, compares them with the crontabs, and records
+# observed and missed runs in a tick journal (/var/lib/tick/shadow.db). Executes no job and changes nothing in cron.
 # Run hourly by tick-shadow.timer; safe to enable while cron keeps running every job.
 #
 #   systemctl enable --now tick-shadow.timer
 #   tick logs --journal /var/lib/tick/shadow.db --since 7d   # observed runs; missed ones are
 #                                                            # "skipped", reason "missed: ..."
 [Unit]
-Description=Tick shadow: record cron's runs and missed runs in the Tick journal
+Description=tick shadow: record cron's runs and missed runs in the tick journal
 Documentation=file:///usr/share/doc/tick/migration.md man:tick(1)
 After=time-sync.target
 

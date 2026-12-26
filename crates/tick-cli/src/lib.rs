@@ -1,4 +1,4 @@
-//! The Tick agent CLI (`tick`): a crontab-compatible cron with a reliability layer.
+//! The tick agent CLI (`tick`): a crontab-compatible cron with a reliability layer.
 //! Port of the Go `cmd/tick`.
 //!
 //! Every subcommand takes an [`App`], which carries the process's I/O, environment lookups, the

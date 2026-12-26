@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# The Tick agent, running one crontab in a container. Build from the repository root:
+# The tick agent, running one crontab in a container. Build from the repository root:
 #   docker build -f packaging/docker/tick.Dockerfile -t tick-local/tick .
 #   docker run -d -v "$PWD/crontab:/etc/tick/crontab:ro" -v tick-state:/var/lib/tick tick-local/tick
 # tick runs as root and keeps its state (/var/lib/tick, 0700) and token (/etc/tick/secret, 0700)

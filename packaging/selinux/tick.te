@@ -1,4 +1,4 @@
-# tick: SELinux policy module for the Tick agent (RPM builds with the `selinux` feature).
+# tick: SELinux policy module for the tick agent (RPM builds with the `selinux` feature).
 #
 # It adds no rules, only a file context (tick.fc): /usr/lib/tick/tick-crond, the copy of
 # /usr/bin/tick that tick.service starts, is labelled crond_exec_t, cronie's own type. systemd

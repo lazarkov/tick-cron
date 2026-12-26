@@ -1,6 +1,6 @@
 [package]
 name = "tick-executor"
-description = "Runs one Tick job: cron-like environment, timeout with process-group kill, flock overlap lock, retries, capped output."
+description = "Runs one tick job: cron-like environment, timeout with process-group kill, flock overlap lock, retries, capped output."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

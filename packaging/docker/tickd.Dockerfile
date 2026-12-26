@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# tickd, the Tick control plane. Build from the repository root:
+# tickd, the tick control plane. Build from the repository root:
 #   docker build -f packaging/docker/tickd.Dockerfile -t tick-local/tickd .
 #   docker run -d -p 8080:8080 -v tickd-data:/var/lib/tickd -e TICKD_ADMIN_TOKEN=... tick-local/tickd
 ARG RUST_IMAGE=rust:1-bookworm

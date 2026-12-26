@@ -17,11 +17,11 @@
 //! What it deliberately does **not** refuse, matching `pam_unix`: a locked password (`!` or `*`
 //! in the password field, `passwd -l`, `usermod -L`). `pam_unix`'s account module never looks at
 //! the hash; only authentication would fail, and cron does not authenticate. A locked account
-//! keeps running its cron jobs under cron, so it does under Tick (lock *and* expire it,
+//! keeps running its cron jobs under cron, so it does under tick (lock *and* expire it,
 //! `usermod -L -e 1`, to stop them).
 //!
 //! Differences from PAM, all in the permissive direction: a user without an `/etc/shadow` entry
-//! (accounts from LDAP/SSSD, or a shadow file Tick cannot read) is not checked here (`pam_unix`
+//! (accounts from LDAP/SSSD, or a shadow file tick cannot read) is not checked here (`pam_unix`
 //! would ask NSS or fail with "Authentication service cannot retrieve authentication
 //! information"); a malformed entry is skipped as glibc skips it. Other account modules
 //! (`pam_access`, `pam_time`, `pam_sss`) need the `pam` feature, which runs the real stack.

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="210" viewBox="0 0 760 210" role="img" aria-labelledby="title desc">
-<title id="title">Memory: Tick vs cron</title>
-<desc id="desc">300 long-running jobs: cron 72.8 MB, Tick 10.3 MB; Idle, 10 jobs: cron 0.67 MB, Tick 1.43 MB</desc>
+<title id="title">Memory: tick vs cron</title>
+<desc id="desc">300 long-running jobs: cron 72.8 MB, tick 10.3 MB; Idle, 10 jobs: cron 0.67 MB, tick 1.43 MB</desc>
 <style>
   .t { font: 600 16px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #1f2328; }
   .s { font: 400 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif; fill: #59636e; }
@@ -21,7 +21,7 @@
 <text class="t" x="0" y="20">Memory</text>
 <text class="s" x="0" y="39">MB (PSS), lower is better</text>
 <rect class="tick" x="610" y="10" width="12" height="12" rx="2"/>
-<text class="k" x="628" y="20">Tick</text>
+<text class="k" x="628" y="20">tick</text>
 <rect class="cron" x="680" y="10" width="12" height="12" rx="2"/>
 <text class="k" x="698" y="20">cron</text>
 <line class="grid" x1="196.0" y1="66" x2="196.0" y2="184"/>

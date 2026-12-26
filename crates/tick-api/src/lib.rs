@@ -1,4 +1,4 @@
-//! JSON wire types shared by the Tick agent (`tick`) and the control plane (`tickd`).
+//! JSON wire types shared by the tick agent (`tick`) and the control plane (`tickd`).
 //! Port of the Go package `tick/api`; field names and JSON shapes are unchanged.
 #![forbid(unsafe_code)]
 use jiff::Timestamp;

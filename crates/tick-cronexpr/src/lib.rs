@@ -1,5 +1,5 @@
 //! Cron schedule expressions compatible with cronie/vixie cron, plus the optional leading
-//! seconds field used by app-level cron libraries. This is a port of Tick's Go package
+//! seconds field used by app-level cron libraries. This is a port of tick's Go package
 //! `internal/cronexpr`, and behaves identically.
 //!
 //! # Syntax
@@ -51,7 +51,7 @@
 //!   of the repeated hour. Wildcard jobs keep their interval and fire in both occurrences
 //!   ("*/30 * * * *" fires at 01:00 and 01:30 EDT, then again at 01:00 and 01:30 EST).
 //!
-//! Cronie applies this special handling only to clock jumps of up to a few hours; Tick
+//! Cronie applies this special handling only to clock jumps of up to a few hours; tick
 //! applies it to offset changes of at most 3 hours (every real DST rule is within that).
 //! Larger offset changes (e.g. a zone switching sides of the date line) are treated as
 //! plain wall-clock discontinuities: skipped times are skipped, repeated times repeat.

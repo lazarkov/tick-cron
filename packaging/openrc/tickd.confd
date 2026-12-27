@@ -1,0 +1,33 @@
+# /etc/conf.d/tickd: settings for /etc/init.d/tickd (shell syntax; every TICKD_* variable here
+# is passed to tickd).
+# Mode 0600: it holds the admin token. Restart after editing: rc-service tickd restart
+# Every variable matches a tickd flag (tickd -h).
+
+# Admin bearer token for /v1/hosts/<host>/token, /v1/jobs, /v1/alerts, /v1/audit. Empty
+# disables the admin endpoints. Generate one: openssl rand -hex 32
+#TICKD_ADMIN_TOKEN=
+
+# Read-only token for the queries only: the web UI, `tickd jobs|runs|alerts|audit` and
+# `tickd mcp` (AI assistants). It cannot report runs, change jobs or manage tokens. Must differ
+# from the admin token. Generate one: openssl rand -hex 32
+#TICKD_READ_TOKEN=
+
+# Listen address (default here 127.0.0.1:8080; put a TLS proxy in front).
+#TICKD_LISTEN=127.0.0.1:8080
+# SQLite database (default /var/lib/tickd/tickd.db, created by the service).
+#TICKD_DB=/var/lib/tickd/tickd.db
+
+# Alert destinations.
+#TICKD_WEBHOOK_URL=https://hooks.example.com/tick
+#TICKD_SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...
+#TICKD_SLACK_CHANNEL=#ops
+# Routes for jobs without an alert= annotation (default: every configured destination).
+#TICKD_ALERT_DEFAULT=webhook,slack
+
+# Evaluation: how often to look for missed/too-long runs, and the default missed-run grace.
+#TICKD_EVAL_INTERVAL=30s
+#TICKD_GRACE=5m
+# IANA zone for jobs that report no time zone.
+#TICKD_DEFAULT_TZ=UTC
+# Largest accepted request body, bytes.
+#TICKD_MAX_BODY=4194304

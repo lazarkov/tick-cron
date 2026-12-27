@@ -1,0 +1,45 @@
+# APKBUILD for tick and tickd on Alpine. Used by scripts/build-apk.sh, which unpacks the static
+# release tarball (scripts/build-musl.sh) next to this file as ./dist and runs abuild; it does
+# not compile anything. pkgver and CARCH come from build-apk.sh.
+pkgname=tick
+pkgver=${TICK_APKVER:?}
+pkgrel=0
+pkgdesc="Crontab-compatible cron with retries, timeouts, run history and alerts"
+url="${TICK_URL:-https://github.com/lazarkov/tick-cron}"
+arch="x86_64 aarch64"
+license="Apache-2.0"
+# Named zones (CRON_TZ, TZ=) need the system time zone database; Alpine ships none by default.
+depends="tzdata"
+makedepends=""
+subpackages="tickd:_tickd"
+install="tick.pre-install tick.post-install tick.pre-deinstall tickd.pre-install"
+source=""
+# Prebuilt, already stripped and static: nothing to build, check, strip or trace.
+options="!check !strip !tracedeps"
+
+package() {
+	d="$startdir/dist"
+	install -Dm755 "$d/bin/tick" "$pkgdir/usr/bin/tick"
+	# tick-crontab is tick under that name (argv[0]). Not set-id: users keep BusyBox crontab,
+	# root may use tick-crontab -u alice -e.
+	ln -s tick "$pkgdir/usr/bin/tick-crontab"
+	# The helper lives off PATH, where tick as root looks for it; the link is for other users.
+	install -Dm755 "$d/bin/tick-uplink" "$pkgdir/usr/lib/tick/tick-uplink"
+	ln -s ../lib/tick/tick-uplink "$pkgdir/usr/bin/tick-uplink"
+	install -Dm755 "$d/openrc/tick.initd" "$pkgdir/etc/init.d/tick"
+	install -Dm644 "$d/openrc/tick.confd" "$pkgdir/etc/conf.d/tick"
+	install -dm700 "$pkgdir/var/lib/tick"
+	install -Dm644 -t "$pkgdir/usr/share/doc/tick" "$d/README.md" \
+		"$d/share/doc/install.md" "$d/share/doc/migration.md" "$d/share/doc/rollback.md"
+	install -Dm644 "$d/LICENSE" "$pkgdir/usr/share/licenses/tick/LICENSE"
+}
+
+_tickd() {
+	pkgdesc="tick control plane: run history, missed-run alerts, web UI, terminal and MCP"
+	install="tickd.pre-install"
+	depends="tzdata"
+	d="$startdir/dist"
+	install -Dm755 "$d/bin/tickd" "$subpkgdir/usr/bin/tickd"
+	install -Dm755 "$d/openrc/tickd.initd" "$subpkgdir/etc/init.d/tickd"
+	install -Dm600 "$d/openrc/tickd.confd" "$subpkgdir/etc/conf.d/tickd"
+}

@@ -181,6 +181,14 @@ sudo sh -c 'cat /proc/sys/kernel/random/boot_id > /var/lib/tick/reboot.id'
 sudo systemctl disable --now cron && sudo systemctl enable --now tick
 ```
 
+On Alpine (OpenRC), the same switch:
+
+```
+sh -c 'cat /proc/sys/kernel/random/boot_id > /var/lib/tick/reboot.id'
+rc-service crond stop && rc-update del crond
+rc-update add tick && rc-service tick start
+```
+
 (`cron` is `crond` on RHEL and Fedora, `cronie` on Arch.) Jobs cron had already started keep
 running to completion: Debian's `cron.service` stops only the daemon. `tick.service` has
 `Conflicts=cron.service crond.service cronie.service`, so starting it stops a running cron,
@@ -196,6 +204,8 @@ sudo tick logs --journal /var/lib/tick/journal.db --since 1h
 sudo tick logs --journal /var/lib/tick/journal.db --failed --output
 pgrep -a cron || echo "no cron daemon"                    # tick also warns in its log if one runs
 ```
+
+On Alpine: `rc-service tick status`, and tick's log is in syslog (`grep tick /var/log/messages`).
 
 Let it run through every schedule you care about (a day covers hourly and daily jobs, a week
 the weekly ones), then compare with the stage A inventory.

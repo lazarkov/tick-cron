@@ -1,0 +1,10 @@
+#!/bin/sh
+# Never touches crond: replace mode is the admin's explicit choice.
+cat >&2 <<'MSG'
+tick is installed; BusyBox crond still runs your crontabs. To switch to tick:
+  tick validate /etc/crontabs/*
+  rc-service crond stop && rc-update del crond
+  rc-update add tick && rc-service tick start
+See /usr/share/doc/tick/migration.md (rollback: rollback.md).
+MSG
+exit 0

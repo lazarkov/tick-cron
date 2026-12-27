@@ -135,7 +135,7 @@ Report vulnerabilities privately through this repository's Security tab, not in 
 
 ## Install
 
-Version 0.1.0. Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 and later) on x86_64 and arm64, and macOS.
+Version 0.1.0. Linux (glibc 2.34+: Debian 12, Ubuntu 22.04, RHEL 9 and later) on x86_64 and arm64, and macOS. From the next release also Alpine (signed apk repository, OpenRC service) and a static build for any other Linux.
 
 ```
 curl -fsSL https://lazarkov.github.io/tick-cron/install.sh | sh
@@ -167,7 +167,7 @@ cargo install --locked --path crates/tick-uplink  # tick-uplink: reports to the 
 cargo install --locked --path crates/tickd        # tickd: the control plane (optional)
 ```
 
-Packages can also be built with Docker alone: `scripts/build-deb.sh` or `scripts/build-rpm.sh`. See [docs/install.md](docs/install.md).
+Packages can also be built with Docker alone: `scripts/build-deb.sh`, `scripts/build-rpm.sh`, or `scripts/build-musl.sh` and `scripts/build-apk.sh` for Alpine. See [docs/install.md](docs/install.md).
 
 ## Replacing cron
 

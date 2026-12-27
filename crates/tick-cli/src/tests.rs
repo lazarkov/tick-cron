@@ -119,6 +119,7 @@ fn dir_sources_skip_junk() {
         "x.dpkg-old",
         "carol",
         "y.rpmnew",
+        "cron.update",
     ] {
         write(&dir.path().join(n), "");
     }
@@ -133,6 +134,45 @@ fn dir_sources_skip_junk() {
         dir_sources(dir.path(), Kind::System)
             .iter()
             .all(|s| s.owner.is_empty())
+    );
+}
+
+#[test]
+fn spool_scan_removes_busybox_update_note() {
+    // BusyBox crontab (Alpine) leaves "cron.update" in the spool for crond; tick, as crond
+    // does, deletes it and never loads it as a crontab.
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("alice"), "* * * * * true\n");
+    write(&dir.path().join("cron.update"), "alice\n");
+    let spool = |clean| {
+        crate::jobs::Spool::new(
+            dir.path().join(".cron.hostname"),
+            std::sync::Arc::new(|| "h".to_string()),
+            clean,
+        )
+    };
+    let dirs = [(dir.path().to_path_buf(), Kind::User)];
+    let logs = std::cell::RefCell::new(Vec::new());
+    let found = spool(false).sources(&dirs, &|l| logs.borrow_mut().push(l.to_string()));
+    assert_eq!(
+        found.iter().map(|s| s.owner.as_str()).collect::<Vec<_>>(),
+        ["alice"]
+    );
+    assert!(
+        dir.path().join("cron.update").exists(),
+        "kept without clean"
+    );
+    let found = spool(true).sources(&dirs, &|l| logs.borrow_mut().push(l.to_string()));
+    assert_eq!(found.len(), 1);
+    assert!(
+        !dir.path().join("cron.update").exists(),
+        "removed by the root scan"
+    );
+    assert!(dir.path().join("alice").exists());
+    assert!(
+        logs.borrow().iter().all(|l| !l.contains("cron.update")),
+        "{:?}",
+        logs.borrow()
     );
 }
 

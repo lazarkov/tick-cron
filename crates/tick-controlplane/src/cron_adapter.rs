@@ -39,6 +39,9 @@ impl NextFire for CronNextFire {
     ) -> Result<Option<Timestamp>, ScheduleError> {
         let loc = if tz.is_empty() {
             self.default_tz.clone()
+        } else if tz == "UTC" || tz == "Etc/UTC" {
+            // Needs no time zone database (Alpine and minimal containers ship none).
+            TimeZone::UTC
         } else {
             TimeZone::get(tz)
                 .map_err(|e| ScheduleError(format!("timezone {}: {e}", go_quote(tz))))?

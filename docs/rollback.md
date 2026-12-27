@@ -65,6 +65,12 @@ systemctl status cron
 pgrep -a tick || echo "tick stopped"
 ```
 
+On Alpine (OpenRC):
+
+```
+rc-service tick stop && rc-update del tick && rc-update add crond && rc-service crond start
+```
+
 What happens:
 
 - **Running jobs.** On stop, tick stops scheduling, gives running jobs 30 s to finish, then

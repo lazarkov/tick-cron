@@ -76,8 +76,11 @@ async fn run(
     on_listen: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
 ) -> Result<(), Error> {
     let cfg = parse_config(args, getenv)?;
-    let tz =
-        jiff::tz::TimeZone::get(&cfg.default_tz).map_err(|e| Error::Timezone(e.to_string()))?;
+    // UTC needs no time zone database (Alpine and minimal containers ship none).
+    let tz = match cfg.default_tz.as_str() {
+        "UTC" | "Etc/UTC" => jiff::tz::TimeZone::UTC,
+        name => jiff::tz::TimeZone::get(name).map_err(|e| Error::Timezone(e.to_string()))?,
+    };
     let store = Arc::new(SqliteStore::open(&cfg.db, None)?);
     let res = serve(&cfg, tz, store.clone(), shutdown, on_listen).await;
     if let Err(e) = store.close() {

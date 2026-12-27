@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# tickd, the tick control plane (Alpine, OpenRC). Installed but not added to a runlevel:
+#   rc-update add tickd && rc-service tickd start
+# Settings: /etc/conf.d/tickd (mode 0600: it holds the admin token).
+
+name="tickd"
+description="tick control plane (tickd)"
+supervisor=supervise-daemon
+command=/usr/bin/tickd
+command_user="tickd:tickd"
+respawn_delay=2
+retry="TERM/30/KILL/5"
+umask=077
+output_logger="logger -t tickd -p daemon.info"
+error_logger="logger -t tickd -p daemon.info"
+
+depend() {
+	need localmount net
+	use logger dns
+}
+
+start_pre() {
+	checkpath -d -m 0700 -o tickd:tickd /var/lib/tickd || return 1
+	: "${TICKD_LISTEN:=127.0.0.1:8080}" "${TICKD_DB:=/var/lib/tickd/tickd.db}"
+	# Every TICKD_* setting from /etc/conf.d/tickd reaches tickd's environment.
+	# shellcheck disable=SC2046
+	export TICKD_LISTEN TICKD_DB $(set | sed -n 's/^\(TICKD_[A-Z0-9_]*\)=.*/\1/p')
+}

@@ -6,9 +6,10 @@
 #
 # Debian 12+, Ubuntu 22.04+: adds the signed apt repository and installs the `tick` package.
 # RHEL, Rocky, Alma 9+ and Fedora: adds the signed dnf repository and installs `tick`.
-# Other Linux (glibc 2.34+) and macOS: installs the release tarball's binaries in
-# $PREFIX/bin (default /usr/local), after checking its SHA-256 (and the signature, when gpg
-# is installed).
+# Alpine 3.18+: adds the signed apk repository and installs `tick` (OpenRC service included).
+# Other Linux and macOS: installs the release tarball's binaries in $PREFIX/bin (default
+# /usr/local), after checking its SHA-256 (and the signature, when gpg is installed): the
+# glibc build on glibc 2.34+, else the static musl build, which runs on any Linux.
 #
 # The signing key is checked against the checksum built into this script before anything
 # trusts it. Nothing about cron changes: the package installs tick's services disabled, and
@@ -24,6 +25,9 @@ BASE=${BASE%/}
 TICK_VERSION=@VERSION@
 KEYRING_SHA256=@KEYRING_SHA256@
 ASC_SHA256=@ASC_SHA256@
+# The apk repository's key (empty: this site has no apk repository).
+APK_KEY_NAME=@APK_KEY_NAME@
+APK_KEY_SHA256=@APK_KEY_SHA256@
 PREFIX=${PREFIX:-/usr/local}
 pkgs=tick
 mode=auto
@@ -117,12 +121,27 @@ dnf_install() {
 	as_root dnf -y install $pkgs
 }
 
+apk_install() {
+	fetch_checked "apk/$APK_KEY_NAME.pub" "$tmp/key.pub" "$APK_KEY_SHA256"
+	as_root install -m 644 "$tmp/key.pub" "/etc/apk/keys/$APK_KEY_NAME.pub"
+	if ! grep -qxF "$BASE/apk" /etc/apk/repositories 2>/dev/null; then
+		if [ -n "$dry" ]; then
+			printf '+ echo %s >> /etc/apk/repositories\n' "$BASE/apk"
+		else
+			printf '%s\n' "$BASE/apk" | $SUDO tee -a /etc/apk/repositories >/dev/null
+		fi
+	fi
+	as_root apk update
+	# shellcheck disable=SC2086
+	as_root apk add $pkgs
+}
+
 tarball_install() {
 	os=$(uname -s)
 	arch=$(uname -m)
 	case $arch in arm64 | aarch64) arch=aarch64 ;; x86_64 | amd64) arch=x86_64 ;; *) die "no build for $arch" ;; esac
 	case $os in
-	Linux) plat=$arch-linux-gnu ;;
+	Linux) if glibc_ok; then plat=$arch-linux-gnu; else plat=$arch-linux-musl; fi ;;
 	Darwin) plat=$arch-apple-darwin ;;
 	*) die "no build for $os (Linux and macOS only)" ;;
 	esac
@@ -130,6 +149,9 @@ tarball_install() {
 	rel=releases/v$TICK_VERSION
 	fetch "$BASE/$rel/SHA256SUMS" "$tmp/SHA256SUMS"
 	want=$(awk -v f="$name.tar.gz" '$2==f{print $1}' "$tmp/SHA256SUMS")
+	if [ -z "$want" ] && [ "$plat" = "$arch-linux-musl" ]; then
+		die "this release has no static build ($name.tar.gz) and the glibc one needs glibc 2.34+"
+	fi
 	[ -n "$want" ] || die "no $name.tar.gz in this release"
 	if command -v gpg >/dev/null 2>&1; then
 		fetch_checked tick.asc "$tmp/tick.asc" "$ASC_SHA256"
@@ -172,22 +194,37 @@ if [ $mode = auto ] && [ "$(uname -s)" = Linux ] && [ -r /etc/os-release ]; then
 	*" debian "*) { [ "${ID}" != debian ] || [ "${major:-0}" -ge 12 ]; } && command -v apt-get >/dev/null && kind=apt ;;
 	*" fedora "* | *" rhel "* | *" centos "*)
 		{ [ "${ID}" = fedora ] || [ "${major:-0}" -ge 9 ]; } && command -v dnf >/dev/null && kind=dnf ;;
+	*" alpine "*) [ -n "$APK_KEY_SHA256" ] && command -v apk >/dev/null && kind=apk ;;
 	esac
-fi
-if [ $kind = tarball ] && [ "$(uname -s)" = Linux ] && ! glibc_ok; then
-	die "needs glibc 2.34 or newer (Debian 12, Ubuntu 22.04, RHEL 9 or later)"
 fi
 
 say "installing $pkgs $TICK_VERSION ($kind) from $BASE"
 case $kind in
 apt) apt_install ;;
 dnf) dnf_install ;;
+apk) apk_install ;;
 tarball) tarball_install ;;
 esac
 
 [ -n "$dry" ] && exit 0
 command -v tick >/dev/null 2>&1 || [ -x "$PREFIX/bin/tick" ] || die "tick is not on PATH after the install"
 say "done: tick $TICK_VERSION"
+if [ $kind = apk ]; then
+	cat <<EOF
+
+Nothing about cron has changed: tick is installed, not running; BusyBox crond still runs
+your crontabs. Next steps (docs: /usr/share/doc/tick/migration.md):
+
+  1. Check that tick reads every crontab the way crond does (read-only):
+       tick validate /etc/crontabs/*
+  2. Wrap one important job, crond keeps scheduling it:
+       0 2 * * * tick exec --name backup -- /usr/local/bin/backup.sh
+  3. Replace crond (going back is the same with the two swapped):
+       rc-service crond stop && rc-update del crond
+       rc-update add tick && rc-service tick start
+EOF
+	exit 0
+fi
 cat <<EOF
 
 Nothing about cron has changed: tick is installed, not running. Next steps

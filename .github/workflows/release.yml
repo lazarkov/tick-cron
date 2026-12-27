@@ -1,7 +1,7 @@
 # Builds every release artifact: Debian and RPM packages (amd64/x86_64 and arm64/aarch64),
-# macOS tarballs (Apple silicon and Intel), and the signed release site from
-# scripts/release.sh (apt and dnf repositories, tarballs, SHA256SUMS, Homebrew formula,
-# install.sh).
+# static Linux tarballs (musl) and Alpine packages from them, macOS tarballs (Apple silicon
+# and Intel), and the signed release site from scripts/release.sh (apt, dnf and apk
+# repositories, tarballs, SHA256SUMS, Homebrew formula, install.sh).
 #
 #   push a tag v*        tests, packages, signed site; a GitHub Release with the files; the site
 #                        deployed to GitHub Pages if the repository variable TICK_PAGES is "true"
@@ -15,6 +15,9 @@
 #                                    Without it the site is signed with a throwaway key and
 #                                    named "site-UNSIGNED-test", and nothing is released.
 #   secret   TICK_SIGNING_PASSPHRASE its passphrase, if it has one
+#   secret   TICK_APK_KEY            RSA private key (PEM) for the Alpine repository (see
+#                                    scripts/build-apk.sh). Without it a signed release has no
+#                                    apk repository; Alpine then installs the static tarball
 #   variable TICK_BASE_URL           the URL the site is served from (default: this
 #                                    repository's GitHub Pages URL)
 #   variable TICK_PAGES              "true": deploy the site to GitHub Pages on tags
@@ -73,6 +76,8 @@ jobs:
         run: DEB_ARCH=${{ matrix.deb }} OUT=$PWD/dist MAINTAINER="${{ vars.TICK_MAINTAINER || 'tick maintainers <packages@tick.invalid>' }}" scripts/build-deb.sh
       - name: RPM packages
         run: RPM_ARCH=${{ matrix.rpm }} OUT=$PWD/dist PACKAGER="${{ vars.TICK_MAINTAINER || 'tick maintainers <packages@tick.invalid>' }}" scripts/build-rpm.sh
+      - name: Static (musl) tarball
+        run: OUT=$PWD/dist scripts/build-musl.sh
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.deb }}
@@ -129,12 +134,19 @@ jobs:
         env:
           TICK_SIGNING_KEY: ${{ secrets.TICK_SIGNING_KEY }}
           TICK_SIGNING_PASSPHRASE: ${{ secrets.TICK_SIGNING_PASSPHRASE }}
+          TICK_APK_KEY: ${{ secrets.TICK_APK_KEY }}
           BASE_URL: ${{ vars.TICK_BASE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}
         run: |
           keys=$(mktemp -d) # 0700: only the key files are private; the site must stay world-readable
           if [ -n "$TICK_SIGNING_KEY" ]; then
             (umask 077 && printf '%s\n' "$TICK_SIGNING_KEY" > "$keys/key.asc" && printf '%s' "$TICK_SIGNING_PASSPHRASE" > "$keys/pass")
             export GPG_KEY=$keys/key.asc GPG_PASSPHRASE_FILE=$keys/pass
+            if [ -n "$TICK_APK_KEY" ]; then
+              (umask 077 && printf '%s\n' "$TICK_APK_KEY" > "$keys/apk.rsa")
+              export APK_KEY=$keys/apk.rsa
+            else
+              echo "::warning::TICK_APK_KEY is not set: the site has no apk repository"
+            fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::TICK_SIGNING_KEY is not set: signing with a throwaway test key"
@@ -143,9 +155,9 @@ jobs:
           fi
           PKGS=$PWD/dist OUT=$PWD/site MACOS=0 scripts/release.sh
           rm -rf "$keys"
-      - name: Install from the site (Debian 12, Ubuntu 24.04, Rocky 9)
+      - name: Install from the site (Debian 12, Ubuntu 24.04, Rocky 9, Alpine)
         run: |
-          for img in debian:bookworm ubuntu:24.04 rockylinux:9; do
+          for img in debian:bookworm ubuntu:24.04 rockylinux:9 alpine:3; do
             docker run --rm -v "$PWD/site:/site:ro" -e TICK_BASE_URL=file:///site "$img" \
               sh -ec 'sh /site/install.sh >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }; tick next -n 1 "0 3 * * *"'
           done

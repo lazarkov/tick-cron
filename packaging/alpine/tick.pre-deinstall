@@ -1,0 +1,8 @@
+#!/bin/sh
+# On removal, stop tick if it runs the crontabs, and say how to get cron back.
+if [ -x /sbin/rc-service ] && rc-service -q tick status 2>/dev/null; then
+	rc-service -q tick stop
+	echo "tick: tick was running your crontabs and has been stopped; no cron daemon runs now." >&2
+	echo "tick: to go back to BusyBox crond: rc-update add crond && rc-service crond start" >&2
+fi
+exit 0

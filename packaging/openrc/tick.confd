@@ -1,0 +1,22 @@
+# /etc/conf.d/tick: settings for /etc/init.d/tick (shell syntax; every TICK_* variable here
+# is passed to tick). Restart tick after editing: rc-service tick restart
+
+# Run journal (default /var/lib/tick/journal.db). Lock files go to locks/ and undelivered
+# reports to a spool next to it. Point `tick logs` / `tick status` at the same file:
+#   tick logs --journal /var/lib/tick/journal.db    (or export TICK_JOURNAL=...)
+#TICK_JOURNAL=/var/lib/tick/journal.db
+
+# Report runs to a tickd control plane. Without TICK_SERVER tick works locally only.
+# The token file holds the per-host token minted by tickd (POST /v1/hosts/<host>/token);
+# keep it root-owned, mode 0600.
+#TICK_SERVER=https://tick.example.com
+#TICK_TOKEN_FILE=/etc/tick/token
+# Host name reported to tickd (default: the hostname).
+#TICK_HOST=
+# Spool for reports tickd has not acknowledged yet (default: next to the journal).
+#TICK_SPOOL=
+
+# Extra arguments for `tick run`, e.g. journal retention or the reload poll interval:
+#   TICK_ARGS="--keep 720h --keep-runs 500 --reload 30s"
+# With --crontab/--system tick runs only the files named, not the system's crontabs.
+TICK_ARGS=""

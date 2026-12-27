@@ -1,0 +1,67 @@
+#!/sbin/openrc-run
+# tick in replace mode (Alpine, OpenRC): runs every crontab on the host, as crond does.
+#
+# Installed but not added to a runlevel. Turning it on is a deliberate switch away from
+# BusyBox crond (two daemons reading the same crontabs run every job twice):
+#
+#   tick validate /etc/crontabs/*
+#   rc-service crond stop && rc-update del crond
+#   rc-update add tick && rc-service tick start
+#
+# Rollback: rc-service tick stop && rc-update del tick && rc-update add crond && rc-service crond start
+#
+# Settings: /etc/conf.d/tick (TICK_JOURNAL, TICK_SERVER, TICK_TOKEN_FILE, TICK_ARGS, ...).
+
+name="tick"
+description="tick cron daemon (replace mode: runs the system and user crontabs)"
+supervisor=supervise-daemon
+command=/usr/bin/tick
+# No arguments: as root tick reads /etc/crontab, /etc/cron.d/* and every user crontab in
+# /var/spool/cron/crontabs (on Alpine a link to /etc/crontabs) and watches them for edits.
+command_args="run ${TICK_ARGS}"
+respawn_delay=5
+# Stopping: SIGTERM stops scheduling, lets running jobs finish for up to 30 s, then
+# terminates their process groups; after 60 s whatever is left gets SIGKILL.
+retry="TERM/60/KILL/5"
+# tick's own log lines (on stderr) go to syslog as cron.info, where BusyBox crond logs; job
+# output is captured in the run journal (tick logs).
+output_logger="logger -t tick -p cron.info"
+error_logger="logger -t tick -p cron.info"
+extra_started_commands="reload"
+description_reload="Re-read every crontab now"
+
+depend() {
+	need localmount
+	use logger net dns
+	after bootmisc ntpd chronyd
+}
+
+start_pre() {
+	# Never alongside a cron daemon: every job would run twice.
+	if pidof crond >/dev/null 2>&1 || pidof cronie >/dev/null 2>&1; then
+		eerror "a cron daemon (crond) is running; stop it first:"
+		eerror "  rc-service crond stop && rc-update del crond"
+		return 1
+	fi
+	# /var/lib/tick, mode 0700: run output in the journal can be sensitive.
+	checkpath -d -m 0700 -o root:root /var/lib/tick || return 1
+	: "${TICK_JOURNAL:=/var/lib/tick/journal.db}"
+	# Every TICK_* setting from /etc/conf.d/tick reaches tick's environment.
+	# shellcheck disable=SC2046
+	export TICK_JOURNAL $(set | sed -n 's/^\(TICK_[A-Z0-9_]*\)=.*/\1/p')
+}
+
+stop_post() {
+	# tick leaves its empty sub-cgroups (tick-daemon/, user-<uid>/) when it exits; systemd
+	# removes a delegated subtree itself, OpenRC does not, and then cannot remove
+	# openrc.tick. Deepest first; a cgroup still holding a process stays.
+	d=/sys/fs/cgroup/openrc.$RC_SVCNAME
+	[ -d "$d" ] && find "$d" -mindepth 1 -depth -type d -exec rmdir {} \; 2>/dev/null
+	return 0
+}
+
+reload() {
+	ebegin "Reloading $RC_SVCNAME crontabs"
+	supervise-daemon "$RC_SVCNAME" --signal HUP
+	eend $?
+}

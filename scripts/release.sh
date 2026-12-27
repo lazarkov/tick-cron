@@ -5,6 +5,7 @@
 #
 #   scripts/build-deb.sh && DEB_ARCH=amd64 scripts/build-deb.sh     # -> target/dist
 #   scripts/build-rpm.sh && RPM_ARCH=x86_64 scripts/build-rpm.sh    # -> target/dist
+#   scripts/build-musl.sh                     # optional: static tarball, Alpine packages
 #   BASE_URL=https://pkg.example.com/tick GPG_KEY=/secure/tick-signing.asc scripts/release.sh
 #
 # Output ($OUT, default <repo>/target/site), every path relative to BASE_URL:
@@ -13,6 +14,8 @@
 #   tick.asc, tick-archive-keyring.gpg  the signing key (armored; binary, for apt's Signed-By)
 #   apt/                                deb $BASE_URL/apt stable main (amd64, arm64)
 #   rpm/tick.repo, rpm/el9/<arch>/      dnf repository, signed packages and metadata
+#   apk/<arch>/, apk/<key>.rsa.pub      Alpine repository (when there are musl tarballs and
+#                                       an APK_KEY): signed packages and APKINDEX
 #   releases/v<ver>/                    tarballs per platform, SHA256SUMS, SHA256SUMS.asc
 #   homebrew/tick.rb                    formula for a tap (see docs/install.md)
 #
@@ -23,6 +26,9 @@
 #              throwaway key is generated next to $OUT and its public half says
 #              "NOT FOR PRODUCTION"; never publish a site signed with it
 #   GPG_PASSPHRASE_FILE  file with the key's passphrase, if it has one
+#   APK_KEY    RSA private key (PEM) for the Alpine repository (see scripts/build-apk.sh).
+#              With TEST_KEY=1 and no APK_KEY, a throwaway one; without either the site has
+#              no apk repository (the static tarballs are still released)
 #   PKGS       directory with the .deb and .rpm files (default <repo>/target/dist)
 #   OUT        output directory (default <repo>/target/site); replaced if it exists
 #   MACOS      1 (default on macOS): build and include the macOS tarball with the host's cargo;
@@ -153,6 +159,29 @@ tarball() { # <dir with bin/ etc.> <platform>
 	tar -C "$work" -czf "$rel/$name.tar.gz" --owner=0 --group=0 "$name" 2>/dev/null ||
 		tar -C "$work" -czf "$rel/$name.tar.gz" "$name"
 }
+# Static musl tarballs (scripts/build-musl.sh), taken as they are; Alpine packages from them.
+shopt -s nullglob
+musl=("$PKGS"/tick-"$version"-*-linux-musl.tar.gz)
+shopt -u nullglob
+((${#musl[@]})) && cp "${musl[@]}" "$rel/"
+apk_name='' apk_sha=''
+if ((${#musl[@]})) && [[ -n ${APK_KEY:-} || ${TEST_KEY:-} == 1 ]]; then
+	# A throwaway key is kept next to the site (like the GPG test key), never inside it.
+	apk_key=${APK_KEY:-}
+	if [[ -z $apk_key ]]; then
+		apk_key="$(dirname "$OUT")/tick-test-NOT-FOR-PRODUCTION.rsa"
+		[[ -s $apk_key ]] || (umask 077 && openssl genrsa -out "$apk_key" 4096 2>/dev/null) ||
+			die "openssl genrsa failed"
+		export APK_KEY_NAME=tick-test-NOT-FOR-PRODUCTION.rsa
+	fi
+	APK_KEY=$apk_key PKGS=$PKGS OUT=$OUT/apk REPO=1 TICK_URL=$BASE_URL "$src/scripts/build-apk.sh"
+	apk_pub=$(cd "$OUT/apk" && ls ./*.rsa.pub)
+	apk_pub=${apk_pub#./}
+	apk_name=${apk_pub%.pub}
+	apk_sha=$(shasum -a 256 "$OUT/apk/$apk_pub" | cut -d' ' -f1)
+elif ((${#musl[@]})); then
+	echo "release: no APK_KEY: no apk repository (the static tarballs are released)" >&2
+fi
 for a in amd64:x86_64-linux-gnu arm64:aarch64-linux-gnu; do
 	da=${a%%:*}
 	t="$work/x-$da"
@@ -234,6 +263,7 @@ key_sha=$(shasum -a 256 "$OUT/tick-archive-keyring.gpg" | cut -d' ' -f1)
 asc_sha=$(shasum -a 256 "$OUT/tick.asc" | cut -d' ' -f1)
 sed -e "s|@BASE_URL@|$BASE_URL|g" -e "s|@VERSION@|$version|g" \
 	-e "s|@KEYRING_SHA256@|$key_sha|g" -e "s|@ASC_SHA256@|$asc_sha|g" \
+	-e "s|@APK_KEY_NAME@|$apk_name|g" -e "s|@APK_KEY_SHA256@|$apk_sha|g" \
 	"$src/packaging/install.sh" > "$OUT/install.sh"
 chmod 644 "$OUT/install.sh"
 
@@ -243,6 +273,11 @@ chmod 644 "$OUT/install.sh"
 # The containers above write as root (on Linux hosts the files then belong to root): give the
 # site to the caller, readable by everyone, as a web server or `apt` (as _apt) reads it.
 docker run --rm -v "$OUT:/site" debian:bookworm sh -c "chown -R $(id -u):$(id -g) /site && chmod -R a+rX,go-w /site"
+
+leaked=$(find "$OUT" -type f \( -name '*.rsa' -o -name '*.key' -o -name 'private*' \))
+if [[ -n $leaked ]]; then
+	die "a private key is inside the site ($OUT); not publishing that"
+fi
 
 echo "release: tick $version site in $OUT for $BASE_URL"
 (cd "$OUT" && find . -type f | sort | sed 's|^\./|  |')

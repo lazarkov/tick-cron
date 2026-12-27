@@ -306,6 +306,7 @@ impl Spool {
         for (d, k) in dirs {
             if *k == Kind::User {
                 if self.clean {
+                    remove_busybox_update(d, logf);
                     let now = std::time::SystemTime::now();
                     let age = crate::cmd_crontab::STALE_TEMP_AGE;
                     for r in crate::cmd_crontab::remove_stale_temps(d, None, None, now, age) {
@@ -322,6 +323,22 @@ impl Spool {
             out.extend(dir_sources(d, *k));
         }
         out
+    }
+}
+
+/// BusyBox `crontab` (Alpine) appends the user's name to this file in the spool after each
+/// install, for BusyBox crond to notice; it is not a crontab. crond reads it and deletes it.
+pub const BUSYBOX_UPDATE: &str = "cron.update";
+
+/// Deletes BusyBox's [`BUSYBOX_UPDATE`] note from a user spool, as BusyBox crond does after
+/// reading it (tick needs no note: it watches the spool). Only a regular file is removed.
+fn remove_busybox_update(dir: &Path, logf: &dyn Fn(&str)) {
+    let p = dir.join(BUSYBOX_UPDATE);
+    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+        && let Err(e) = std::fs::remove_file(&p)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        logf(&format!("cannot remove {}: {e}", p.display()));
     }
 }
 
@@ -345,6 +362,7 @@ pub fn dir_sources(dir: &Path, kind: Kind) -> Vec<Source> {
     names
         .into_iter()
         .filter(|(n, _)| kind != Kind::System || valid_system_name(n))
+        .filter(|(n, _)| kind != Kind::User || n != BUSYBOX_UPDATE)
         .filter(|(n, _)| {
             !(n.starts_with('.')
                 || n.ends_with('~')

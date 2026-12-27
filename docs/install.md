@@ -15,21 +15,26 @@ watches is decided later, step by step: see [migration.md](migration.md).
 
 `scripts/release.sh` turns the built packages into one static site: a signed apt repository
 (amd64, arm64), a signed dnf repository (x86_64, aarch64; packages and metadata signed),
-release tarballs for Linux and macOS with a signed `SHA256SUMS`, a Homebrew formula, and
-`install.sh`. Any static host serves it unchanged (object storage behind a CDN, nginx,
+a signed apk repository for Alpine (x86_64, aarch64; with an `APK_KEY`), release tarballs
+for Linux (glibc, and static musl) and macOS with a signed `SHA256SUMS`, a Homebrew formula,
+and `install.sh`. Any static host serves it unchanged (object storage behind a CDN, nginx,
 GitHub Pages); nothing in it runs on the server.
 
 ```
 scripts/build-deb.sh && DEB_ARCH=amd64 scripts/build-deb.sh
 scripts/build-rpm.sh && RPM_ARCH=x86_64 scripts/build-rpm.sh
-BASE_URL=https://pkg.example.com/tick GPG_KEY=/secure/tick-signing.asc scripts/release.sh
+scripts/build-musl.sh            # static tarball of this machine's architecture (optional)
+BASE_URL=https://pkg.example.com/tick GPG_KEY=/secure/tick-signing.asc \
+  APK_KEY=/secure/tick.rsa scripts/release.sh
 # upload target/site/ to that URL, e.g. rclone sync target/site/ remote:bucket/tick
 ```
 
 The signing key is an RSA key kept offline; its public half is `tick.asc` on the site, and
 `install.sh` carries the key's SHA-256, so a host that serves another key cannot get a new
 install to trust it. Keep the key: every later release must be signed with the same one, or
-existing installs refuse the repository. `TEST_KEY=1` signs with a throwaway key for local
+existing installs refuse the repository. Alpine's apk does not use OpenPGP, so the apk
+repository has its own RSA key (`openssl genrsa -out tick.rsa 4096`), published as
+`apk/tick.rsa.pub`; the same rule applies to it. `TEST_KEY=1` signs with a throwaway key for local
 tests (`BASE_URL=file:///site`, then mount the site at `/site` in a container).
 
 Users then install with `curl -fsSL https://pkg.example.com/tick/install.sh | sh`, or by hand:
@@ -42,10 +47,14 @@ echo "deb [signed-by=/usr/share/keyrings/tick-archive-keyring.gpg] https://pkg.e
 apt update && apt install tick
 # RHEL, Rocky, Alma 9+, Fedora
 curl -fsSLo /etc/yum.repos.d/tick.repo https://pkg.example.com/tick/rpm/tick.repo && dnf install tick
+# Alpine
+wget -O /etc/apk/keys/tick.rsa.pub https://pkg.example.com/tick/apk/tick.rsa.pub
+echo https://pkg.example.com/tick/apk >> /etc/apk/repositories && apk update && apk add tick
 ```
 
-The installer picks apt or dnf from `/etc/os-release` and otherwise installs the tarball's
-binaries in `/usr/local/bin` (glibc 2.34 or newer, or macOS). It starts nothing and changes
+The installer picks apt, dnf or apk from `/etc/os-release` and otherwise installs the
+tarball's binaries in `/usr/local/bin`: the glibc build on glibc 2.34 or newer, the static
+musl build on any other Linux, or the macOS build. It starts nothing and changes
 nothing about cron. For Homebrew, put `homebrew/tick.rb` in a tap repository
 (`homebrew-tick/Formula/tick.rb`).
 
@@ -374,9 +383,58 @@ tick-cli tests that run crontabs from `/tmp`: their files are `user_tmp_t`, no e
 any cron context, so tick refuses them exactly as cronie would. Run those tests without the
 feature, or permissive.
 
+## Alpine packages
+
+`tick` and `tickd` for Alpine (any version: the binaries are static) on x86_64 and aarch64,
+with OpenRC services instead of systemd units. They are packed from the static tarball, so
+building them needs only Docker:
+
+```
+scripts/build-musl.sh                       # -> target/dist/tick-<ver>-<arch>-linux-musl.tar.gz
+TEST_KEY=1 scripts/build-apk.sh             # -> target/apk/<arch>/tick-<ver>-r0.apk, tickd-...
+```
+
+`build-musl.sh` compiles natively in `rust:1-alpine` for the machine's architecture;
+`build-apk.sh` packs every musl tarball it finds, for either architecture, and signs the
+packages with `APK_KEY` (or a throwaway key with `TEST_KEY=1`; then `apk add
+--allow-untrusted`, or trust `target/apk/*.rsa.pub`).
+
+What differs from Debian:
+
+- **Service.** `/etc/init.d/tick` (supervise-daemon) and `/etc/conf.d/tick`, which takes the
+  same `TICK_*` settings as `/etc/default/tick`. It is installed but not added to a runlevel,
+  and refuses to start while `crond` runs. `rc-service tick reload` re-reads the crontabs.
+  tick's own log lines go to syslog (`logger -t tick`, facility cron), as BusyBox crond's do.
+- **Crontabs.** Alpine keeps them in `/etc/crontabs/USER`; `/var/spool/cron/crontabs` is a
+  link to it, which tick reads. The root crontab Alpine ships (`run-parts /etc/periodic/...`)
+  runs unchanged. Users keep BusyBox `crontab` (it needs the `busybox-suid` package, as under
+  crond): tick sees an edit at once, and removes the `cron.update` note BusyBox leaves for
+  crond. `tick-crontab` is not set-id, so only root uses it.
+- **No PAM, no SELinux.** Alpine uses neither; user jobs get the account's groups and limits
+  directly, as under BusyBox crond.
+- **cgroups.** With OpenRC's unified cgroups (`rc_cgroup_mode="unified"` in `/etc/rc.conf`)
+  tick gets `/sys/fs/cgroup/openrc.tick` and runs other users' jobs in their own cgroups
+  there, as under systemd, so a timeout kills everything such a run started; without them
+  (and for root's jobs) a timeout kills the job's process group.
+- **Time zones.** The packages depend on `tzdata`, which Alpine does not install by default:
+  without it only UTC works (`CRON_TZ=Europe/Berlin` is an error). The static tarball needs
+  `/usr/share/zoneinfo` for the same reason.
+
+Turn it on:
+
+```
+tick validate /etc/crontabs/*
+rc-service crond stop && rc-update del crond
+rc-update add tick && rc-service tick start
+# back: rc-service tick stop && rc-update del tick && rc-update add crond && rc-service crond start
+```
+
+`tickd` runs as the system user `tickd` (`/etc/init.d/tickd`, settings in `/etc/conf.d/tickd`,
+mode 0600, database in `/var/lib/tickd`): `rc-update add tickd && rc-service tickd start`.
+
 ## From source
 
-Needs Rust 1.88 or newer; SQLite is bundled.
+Needs Rust 1.89 or newer; SQLite is bundled.
 
 ```
 cargo build --release --locked -p tick-cli -p tick-uplink -p tickd

@@ -1,0 +1,5 @@
+#!/bin/sh
+# The unprivileged user tick (as root) runs the tick-uplink helper as: no login shell, no home.
+addgroup -S tick-uplink 2>/dev/null
+adduser -S -D -H -h /nonexistent -s /sbin/nologin -G tick-uplink -g "tick uplink helper" tick-uplink 2>/dev/null
+exit 0
